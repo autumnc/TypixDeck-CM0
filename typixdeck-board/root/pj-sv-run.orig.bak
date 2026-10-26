@@ -1,0 +1,40 @@
+#!/bin/sh
+# pjournal-lvgl 开机自启(runit 服务)。
+#
+# 为什么要 openvt:应用要一个真正的 VT —— 它靠 /dev/tty 那条路收键盘字节
+# (src/linux_input.cpp 的 open_console_input_fd),还会对那个 tty 做 KDSETMODE。
+# 没有控制终端时虽然有「退回当前活动 VT」的兜底,但实测直接从服务里跑会段错误,
+# 所以沿用一直可用的 openvt:-c 7 挑 VT7,-s 切过去。
+# 挑 7 不挑 1:内核 cmdline 是 console=tty1,VT1 上内核和 agetty 会往上写字符,
+# 7 号是安静的,没人跟应用抢 framebuffer。
+#
+# fcitx5 那条 session bus 要备好:应用会去 fcitx5 的 /proc/<pid>/environ 里抄 bus 地址
+# (fcitx5_ime.cpp)。这套准备逻辑在 ~ywz/.bash_profile 里只有一份,这里用登录 shell 触发,
+# 不重抄。
+#
+# 但**不等它**:这一趟(起 dbus-daemon + 冷启 fcitx5)实测要 1.7 秒,挡在 openvt 前面
+# 就是白等。放后台跑,应用先上屏。拿不到 bus 地址时 Fcitx5Ime::begin() 是立刻返回
+# false 的(不会去等满那 1.2 秒的超时),它那个 100ms 兜底定时器会在 fcitx5 起来之后
+# 自己接上;代价只是开机头两秒中文打不出来,英文和翻页不受影响。
+exec 2>&1
+
+# 板子没有 RTC,开机时内核钟停在 1970,chrony 要等 wlan 起来才校时(实测约 1 分钟)。
+# fake-hwclock 把上次关机的时间存在 /etc/fake-hwclock.data,这里先捞回来 —— 不然
+# 应用首帧画的是 1970,那段时间里新建的日记还会被存成 1970-01-01_*.txt。
+# 不能指望 fake-hwclock 那个服务先跑:runsvdir 是并行派发的,没有先后保证。
+# load 只在「当前钟 ≤ 存档钟」时才设时间,chrony 校过之后再调是空操作,重复调用无害。
+command -v fake-hwclock >/dev/null 2>&1 && fake-hwclock load
+
+runuser -l ywz -c 'true' &
+
+# 背光节点是 pwm_bl 模块带出来的,权限由 /etc/udev/rules.d/80-backlight.rules 给。
+# udevd 和本服务是并行起的,这里等一下(最多 2 秒),否则开机那次「把设置里的亮度
+# 写进硬件」会静默失败,屏幕停在驱动默认亮度上。等不到也照常往下走。
+i=0
+while [ "$i" -lt 20 ] && [ ! -w /sys/class/backlight/backlight_pwm/brightness ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+
+exec openvt -f -c 7 -s -w -- \
+    /usr/bin/runuser -u ywz -- /usr/bin/env HOME=/home/ywz /home/ywz/pjournal-lvgl

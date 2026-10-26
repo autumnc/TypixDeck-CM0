@@ -1,0 +1,18 @@
+#!/bin/sh
+# typix-imed:常驻输入法服务。全机唯一一份 glib/fcitx5 D-Bus 客户端 —— 各个 app 不再
+# 各自静态链一遍 glib,而是连它的 unix socket($HOME/.typix-ime/sock)。
+#
+# 必须降到 ywz 跑,有两个原因:
+#   - 它要连 **ywz 的** session bus(地址从 fcitx5 的 /proc/<pid>/environ 里抄);
+#   - 客户端(app)也是 ywz,SO_PEERCRED 那道校验要求两边同 uid。
+# 用 runuser 而不是 chpst:-u 不带附加组,runuser 会照 /etc/passwd 全带上(和 launcher /
+# typix-voice-agent 同一个做法)。
+#
+# 不 openvt、不碰 /dev/fb0 也不碰 VT:它没有任何界面,只开一条 socket。
+#
+# 启动顺序不用管。它可能比 dbus-daemon / fcitx5 起得早(那两位是 launcher 的 run 脚本
+# 里 `runuser -l ywz` 拉起来的),连不上就按 1s→2s→4s…最多 30s 退避重试,起来之后自己
+# 接上 —— 代价只是开机头几秒中文打不出来。
+exec 2>&1
+exec /usr/bin/runuser -u ywz -- /usr/bin/env HOME=/home/ywz \
+    /home/ywz/.typix-ime/bin/typix-imed

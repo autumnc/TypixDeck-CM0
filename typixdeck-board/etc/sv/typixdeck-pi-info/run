@@ -1,0 +1,6 @@
+#!/bin/sh
+# TypixDeck: 把 Linux 侧的状态经 USB CDC 报给 ESP32 的仪表盘。
+# 原厂 Pi 系统里这是 systemd 的 typixdeck-pi-info.service,这台是 Void + runit。
+# 不降权:/dev/ttyACM0 是 root:dialout、/dev/vcio 是 root:root,都要 root。
+exec 2>&1
+exec /usr/local/bin/typixdeck-pi-info

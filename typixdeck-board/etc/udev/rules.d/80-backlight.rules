@@ -1,0 +1,4 @@
+# pjournal-lvgl: 让 video 组(含普通用户 ywz)能调背光。
+# 内核导出的 /sys/class/backlight/*/brightness 默认 root:root 0644,
+# 应用以 ywz 身份运行,不放开权限的话背光浮层只是改设置、屏幕不动。
+SUBSYSTEM=="backlight", ACTION=="add", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness", RUN+="/bin/chmod g+w /sys/class/backlight/%k/brightness"

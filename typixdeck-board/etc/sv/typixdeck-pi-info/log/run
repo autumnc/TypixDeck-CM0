@@ -1,0 +1,3 @@
+#!/bin/sh
+# 打时间戳,顺便能量开机到第一条遥测的耗时。
+exec svlogd -tt /var/log/typixdeck-pi-info

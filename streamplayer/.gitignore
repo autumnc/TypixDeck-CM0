@@ -1,0 +1,2 @@
+# 给编辑器/LSP 用的编译数据库(scripts/deploy.sh 之外,本机 cmake 生成后软链过来)
+/compile_commands.json

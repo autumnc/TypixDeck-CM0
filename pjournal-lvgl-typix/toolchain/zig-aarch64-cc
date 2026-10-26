@@ -1,0 +1,4 @@
+#!/bin/sh
+# zig 自带 libc/libc++/链接器,交叉编译 aarch64 不用额外装工具链。
+# musl 静态链接:出来的可执行文件在设备上零运行时依赖,也不受设备 glibc 升级影响。
+exec zig cc -target aarch64-linux-musl "$@"

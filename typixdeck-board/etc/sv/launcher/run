@@ -1,0 +1,94 @@
+#!/bin/sh
+# 图形界面开机自启(runit 服务)。注意:**这一支起的是启动器,不是应用本体。**
+#
+# 启动器不再走 exec 链自弃了:它自己是**常驻监督进程** —— fork 出一个界面子进程,
+# 子进程选中 app 时就地 execv 过去,被 waitpid 收走后监督进程再 fork 下一个(见
+# Launcher/src/main.cpp 的 run_supervisor)。所以这份 run 脚本整场只跑一次,开机起
+# 一个监督进程就一直活着,「从 app 回到启动器」不再需要 runsv 把整条脚本重跑一遍。
+# app 那边退出时走 linux_console_set_handoff() 把 VT 留在图形模式,不切回文字控制台,
+# 中间才不会闪一下。
+#
+# 为什么要 openvt:应用要一个真正的 VT —— 它靠 /dev/tty 那条路收键盘字节
+# (src/linux_input.cpp 的 open_console_input_fd),还会对那个 tty 做 KDSETMODE。
+# 没有控制终端时虽然有「退回当前活动 VT」的兜底,但实测直接从服务里跑会段错误,
+# 所以沿用一直可用的 openvt:-c 7 挑 VT7,-s 切过去。
+# 挑 7 不挑 1:内核 cmdline 是 console=tty1,VT1 上内核和 agetty 会往上写字符,
+# 7 号是安静的,没人跟应用抢 framebuffer。
+#
+# openvt -w 会一直等监督进程 —— 监督进程不退,所以这趟也不会退,正是想要的效果。
+# 监督进程自己挂了 PDEATHSIG 订阅 openvt,`sv down` / `sv restart` 杀掉 openvt 时
+# 它会跟着退,不会赖在 VT7 上。
+#
+# fcitx5 那条 session bus 要备好:应用会去 fcitx5 的 /proc/<pid>/environ 里抄 bus 地址
+# (fcitx5_ime.cpp)。这套准备逻辑在 ~ywz/.bash_profile 里只有一份,这里用登录 shell 触发,
+# 不重抄。
+#
+# 但**不等它**:这一趟(起 dbus-daemon + 冷启 fcitx5)实测要 1.7 秒,挡在 openvt 前面
+# 就是白等。放后台跑,应用先上屏。拿不到 bus 地址时 Fcitx5Ime::begin() 是立刻返回
+# false 的(不会去等满那 1.2 秒的超时),它那个 100ms 兜底定时器会在 fcitx5 起来之后
+# 自己接上;代价只是开机头两秒中文打不出来,英文和翻页不受影响。
+exec 2>&1
+
+# 开机时内核钟停在 1970,chrony 要等 wlan 起来才校时(实测约 1 分钟)。
+# 板子上真正的 RTC 是颗 RX8130,但它挂在 ESP32 自己的 I2C 上(0x32),Pi 的总线够不着,
+# 唯一通路是 USB CDC —— 见 /usr/local/src/typixdeck-rtc.c。拿得到就直接把系统钟拨对,
+# 开头那 1 分钟里建/存的日记才是今天的日期。
+#
+# 拿不到(ESP32 没跑 app、CDC 还没枚举、或芯片置了 VLF=走时不可信)就退回 fake-hwclock:
+# 它把上次关机的时间存在 /etc/fake-hwclock.data,只有分钟精度,但总比 1970 强。
+# 不能指望 fake-hwclock 那个服务先跑:runsvdir 是并行派发的,没有先后保证,这里自己调。
+#
+# 上面这段准备只该在**真正的开机**做一次。启动器改成常驻监督进程之后,这份脚本本来
+# 就只跑一次(不再有 runsv 的循环),戳记算是多一层保险:哪轮监督进程真的崩了、runsv
+# 把脚本重跑一遍,整段准备也不会再走第二次 ——
+#   - typixdeck-rtc restore 拿芯片时间覆盖系统钟 —— chrony 刚校好,这一下又给拨回去;
+#   - runuser -l ywz 再拉一遍登录 shell,连带 dbus/fcitx5;
+#   - 末尾那个 chrony 守候子进程每轮多 fork 一个。
+# 用 /run(tmpfs,重启即清)上的戳记锁住。戳记在整段跑完之后才落 —— 哪一步卡住没走完,
+# 下一轮还会重试。
+if [ ! -e /run/typixdeck-ui-ready ]; then
+    i=0
+    while [ "$i" -lt 10 ] && [ ! -e /dev/ttyACM0 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+
+    if [ -x /usr/local/bin/typixdeck-rtc ] && /usr/local/bin/typixdeck-rtc restore; then
+        :                                   # 芯片走时可信,直接用
+    else
+        command -v fake-hwclock >/dev/null 2>&1 && fake-hwclock load
+    fi
+
+    runuser -l ywz -c 'true' &
+
+    # 背光节点是 pwm_bl 模块带出来的,权限由 /etc/udev/rules.d/80-backlight.rules 给。
+    # udevd 和本服务是并行起的,这里等一下(最多 2 秒),否则开机那次「把设置里的亮度
+    # 写进硬件」会静默失败,屏幕停在驱动默认亮度上。等不到也照常往下走。
+    i=0
+    while [ "$i" -lt 20 ] && [ ! -w /sys/class/backlight/backlight_pwm/brightness ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+
+    # chrony 校完时把系统钟回推给芯片一次,免得芯片自己越走越偏(它 VBAT 上那颗 ML621
+    # 是可充的,固件开机已置 CHGEN,见 TypixDeck-esp32s3-firmware/README.md)。
+    # 后台跑:要等 wlan 起来,实测约 1 分钟,不能挡着上屏。
+    # 「校上了」看 chronyc 的 Leap status —— 内核那个 STA_UNSYNC 位 chrony 根本不动,
+    # adjtimex() 在这台机器上永远报 TIME_ERROR,拿它当判据会一直等到超时。
+    (
+        if command -v chronyc >/dev/null 2>&1; then
+            i=0
+            while [ "$i" -lt 180 ] && ! chronyc tracking 2>/dev/null | grep -q 'Leap status *: Normal'; do
+                sleep 10
+                i=$((i + 1))
+            done
+            [ "$i" -lt 180 ] || exit 0      # 半小时都没校上,别留着白等
+        fi
+        /usr/local/bin/typixdeck-rtc save
+    ) &
+
+    : > /run/typixdeck-ui-ready
+fi
+
+exec openvt -f -c 7 -s -w -- \
+    /usr/bin/runuser -u ywz -- /usr/bin/env HOME=/home/ywz /home/ywz/Apps/launcher

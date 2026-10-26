@@ -1,0 +1,4 @@
+#!/bin/sh
+# 应用自己的 stdout/stderr 被 openvt 绑到 VT 上了,抓不到;这里收的是 run 脚本
+# 这层的报错(runuser/openvt 起不来时才有内容)。-tt 打时间戳,顺便能量开机耗时。
+exec svlogd -tt /var/log/launcher

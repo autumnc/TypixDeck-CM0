@@ -1,0 +1,14 @@
+#
+# See fstab(5).
+#
+# PARTUUIDs are used instead of device nodes so the same rootfs boots from SD,
+# USB, or any other medium. They are fixed by the partition table, set with:
+#   sfdisk --disk-id /dev/<disk> 0xe6e7c46b
+#   p1 = boot (vfat)   -> e6e7c46b-01
+#   p2 = root (ext4)   -> e6e7c46b-02
+#
+# <file system>			<dir>	<type>	<options>		<dump>	<pass>
+PARTUUID=e6e7c46b-02		/	ext4	defaults,noatime	0	1
+PARTUUID=e6e7c46b-01		/boot	vfat	defaults,noatime	0	0
+tmpfs				/tmp	tmpfs	defaults,nosuid,nodev	0	0
+/swapfile none swap sw 0 0

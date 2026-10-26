@@ -1,0 +1,4 @@
+#!/bin/sh
+# run 脚本已经 2>&1 把 daemon 的 stderr 并过来了。-tt 打时间戳:连上 fcitx5 花了多久、
+# 哪个 app 什么时候接进来的,看日志能对出来。
+exec svlogd -tt /var/log/typix-imed

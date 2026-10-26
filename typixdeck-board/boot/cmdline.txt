@@ -1,0 +1,1 @@
+quiet loglevel=3 logo.nologo console=tty1 root=PARTUUID=e6e7c46b-02 rootfstype=ext4 rw fsck.repair=yes rootwait cfg80211.ieee80211_regdom=CN vt.global_cursor_default=0

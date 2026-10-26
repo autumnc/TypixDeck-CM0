@@ -1,0 +1,11 @@
+# 构建产物与生成物
+build/
+build-*/
+.cache/
+compile_commands.json
+
+# CM0 rootfs / 系统镜像 / 构建环境(公开发布,不入库)
+void/
+
+# 子项目原来的 .git 备份(内容已作为普通文件并入本仓库)
+.git-archived/

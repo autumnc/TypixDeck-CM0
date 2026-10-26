@@ -1,0 +1,22 @@
+#!/bin/sh
+# vim: set ts=4 sw=4 et:
+
+PATH=/usr/bin:/usr/sbin
+
+. /etc/runit/functions
+
+# TypixDeck: stage1 那一串 "=> ..." 全压掉。只覆盖本 shell 的 msg,
+# stage3(关机)不受影响;msg_warn/msg_error 保留,出错还得看得见。
+msg() { :; }
+
+msg "Welcome to Void!"
+
+[ -r /etc/rc.conf ] && . /etc/rc.conf
+
+# Start core services: one-time system tasks.
+detect_container
+for f in /etc/runit/core-services/*.sh; do
+	[ -r $f ] && . $f
+done
+
+msg "Initialization complete, running stage 2..."

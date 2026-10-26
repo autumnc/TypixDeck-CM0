@@ -1,0 +1,11 @@
+#!/bin/sh
+# openvt -w 只负责等子进程退出,信号不会往下转:`sv down` / `sv restart` 把 openvt
+# 杀了之后,应用可能还挂在 VT7 上。这里补一刀,免得下次起来两个实例抢 framebuffer。
+#
+# 起的是**监督进程**(~/Apps/launcher),它自己订阅了 PDEATHSIG、openvt 一走就会跟着
+# 退,正常情况下这条 pkill 收不到东西;界面/app 是它 fork 出来的子进程,进程名/路径在
+# execv 之后变成 ~ywz/Apps/ 下面那个(文件名即显示名),监督进程那份路径不变。两条都留着:
+# 监督进程本身、被它 exec 过去的应用、以及直接跑老路径(pjournal-lvgl)的测试。
+pkill -f '[/]home/ywz/Apps/' 2>/dev/null
+pkill -f '[/]home/ywz/pjournal-lvgl' 2>/dev/null
+exit 0

@@ -1,0 +1,36 @@
+# TypixDeck CM0 (RP3A0 / BCM2710A1) - Void Linux
+# Boot firmware configuration. See http://rptl.io/configtxt
+
+arm_64bit=1
+disable_overscan=1
+arm_boost=1
+
+# No firmware rainbow splash
+disable_splash=1
+
+# No initramfs: the Void rpi-kernel has ext4 built in (CONFIG_EXT4_FS=y)
+auto_initramfs=0
+
+# VC4 KMS driver for the DPI panel
+dtoverlay=vc4-kms-v3d
+max_framebuffers=2
+
+# Let the kernel set its own video= mode instead of the firmware
+disable_fw_kms_setup=1
+
+# --- TypixDeck hardware ---
+# The DPI panel must come before the backlight overlay, which attaches to /panel.
+dtoverlay=vc4-kms-dpi-3inch2-1024x768
+dtoverlay=gt911-touch-3inch2-1024x768
+dtoverlay=pwm-backlight-3inch2-bcm
+enable_uart=0
+
+# EMC2301 fan controller on the module SDA0/SCL0 pair (GPIO44/45, i2c0mux/i2c@1)
+dtoverlay=i2c-fan,emc2301,i2c_csi_dsi
+
+# STC3117 fuel gauge (U53, 0x70) on the same bus
+dtoverlay=stc3117-gauge
+
+# NOTE: do NOT enable dtparam=audio=on - the BCM PWM block drives the
+# backlight on this board.
+# --- end TypixDeck hardware ---

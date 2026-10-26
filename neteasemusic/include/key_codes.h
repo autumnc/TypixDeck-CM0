@@ -1,0 +1,33 @@
+#pragma once
+
+enum AppKey {
+    KEY_NONE = 0,
+    KEY_UP = 0x80,
+    KEY_DOWN = 0x81,
+    KEY_LEFT = 0x82,
+    KEY_RIGHT = 0x83,
+    KEY_IME_TOGGLE = 0x84,
+    KEY_CTRL_ENTER = 0x85,
+    KEY_SHIFT_UP = 0x86,
+    KEY_SHIFT_DOWN = 0x87,
+    KEY_SHIFT_LEFT = 0x88,
+    KEY_SHIFT_RIGHT = 0x89,
+    KEY_CTRL_I = 0x8A,
+    KEY_FULLWIDTH_TOGGLE = 0x8B,
+    KEY_TRAD_TOGGLE = 0x8C,
+    KEY_LSHIFT_TAP = 0x8D,
+    KEY_HOME = 0x8E,
+    KEY_END = 0x8F,
+    KEY_FILE_BASE = 0x90,
+    KEY_PAGE_UP = 0xA0,
+    KEY_PAGE_DOWN = 0xA1,
+    KEY_SEARCH = 0xA2,
+    KEY_HELP = 0xA3,
+    KEY_REDO = 0xA4,
+    KEY_IM_SWITCH = 0xA5,
+    KEY_POWER = 0xA6,
+    // 顶排的 ◯/⬠。硬件上走的是 KC_BRIU/KC_BRID,这台机器没有背光服务,
+    // 本程序把它们当音量加减用。
+    KEY_VOLUME_UP = 0xA7,
+    KEY_VOLUME_DOWN = 0xA8,
+};
