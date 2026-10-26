@@ -9,3 +9,6 @@ void/
 
 # 子项目原来的 .git 备份(内容已作为普通文件并入本仓库)
 .git-archived/
+
+# 含家庭 WiFi 凭据,公开仓库不入库(文件保留在本地)
+typixdeck-board/etc/wpa_supplicant/wpa_supplicant.conf
