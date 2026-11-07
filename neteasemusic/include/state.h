@@ -18,6 +18,9 @@ struct AppState {
     Song current_song;
     std::vector<Playlist> playlists;
     std::vector<Playlist> recommend_playlists;
+    std::vector<Playlist> playlist_search_results;
+    // 搜歌单视图的焦点：false = 搜索框（输入/Enter 发起搜索），true = 结果列表。
+    bool playlist_search_list_focus = false;
     std::vector<Song> playlist_songs;
     std::vector<Song> daily_songs;
     std::vector<Song> similar_songs;

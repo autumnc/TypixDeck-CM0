@@ -34,6 +34,8 @@ public:
     bool daily_songs(int limit, std::vector<Song> &out, std::string &err);
 
     bool search(const std::string &keywords, int limit, std::vector<Song> &out, std::string &err);
+    bool search_playlists(const std::string &keywords, int limit, std::vector<Playlist> &out,
+                          std::string &err);
     bool hot_search(std::vector<std::string> &out, std::string &err);
 
     bool song_comments(int64_t id, int limit, std::vector<SongComment> &out, std::string &err);

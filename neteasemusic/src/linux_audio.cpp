@@ -162,7 +162,14 @@ bool AlsaPcm::drain() {
     const timespec pause = {0, 20 * 1000 * 1000};
     for (int i = 0; i < 500; i++) {  // 最多 10s,正常情况十几轮就结束了
         long delay = 0;
-        if (ioctl(fd_, IOCTL_DELAY, &delay) < 0) break;
+        const int ret = ioctl(fd_, IOCTL_DELAY, &delay);
+        // 缓冲见底后驱动把流置成 XRUN,DELAY 就改回 EPIPE。在 drain 这个语境里这
+        // 不是错:XRUN 说明环里的最后一帧也已经交给设备了(小尾巴上是这个行为,
+        // 板载 UAC 则会先看到 delay<=0)。
+        if (ret < 0) {
+            if (errno == EPIPE || errno == ESTRPIPE) return true;
+            break;
+        }
         if (delay <= 0) return true;
         nanosleep(&pause, nullptr);
     }
@@ -240,4 +247,36 @@ std::string alsa_uac_pcm(int device, bool playback) {
     char fallback[64];
     snprintf(fallback, sizeof fallback, "/dev/snd/pcmC0D%d%c", device, playback ? 'p' : 'c');
     return std::string(fallback);
+}
+
+std::string alsa_usb_dac_pcm(int device) {
+    // 卡号会变,型号也会换,所以只认「驱动是 USB-Audio、id 不是板载 UACCDC」。
+    // 板载那块 ESP32 UAC 同样报 USB-Audio,靠 id 排掉;vc4-hdmi 的驱动名不是
+    // USB-Audio,自然也不会被选中。
+    FILE *f = fopen("/proc/asound/cards", "re");
+    if(!f) return std::string();
+    char line[256];
+    int found = -1;
+    while(fgets(line, sizeof line, f)) {
+        const char *p = line;
+        while(*p == ' ' || *p == '\t') p++;
+        if(*p < '0' || *p > '9') continue;  // 续行(设备位置那行)不是卡片行
+        const int idx = atoi(p);
+        while(*p && *p != '[') p++;
+        if(!*p) continue;
+        const char *id_end = strchr(p, ']');
+        if(!id_end) continue;
+        if(id_end - p > 6 && strncmp(p + 1, "UACCDC", 6) == 0) continue;
+        const char *driver = id_end + 1;
+        while(*driver == ' ' || *driver == '\t' || *driver == ':') driver++;
+        if(strncmp(driver, "USB-Audio", 9) != 0) continue;
+        found = idx;
+        break;
+    }
+    fclose(f);
+    if(found < 0) return std::string();
+
+    char path[64];
+    snprintf(path, sizeof path, "/dev/snd/pcmC%dD%d%c", found, device, 'p');
+    return std::string(path);
 }

@@ -366,6 +366,7 @@ static std::string header_status(const AppState &state) {
 static const char *mode_label(ViewMode mode) {
     switch(mode) {
     case ViewMode::Search: return "搜索";
+    case ViewMode::PlaylistSearch: return "搜歌单";
     case ViewMode::Login: return "登录";
     case ViewMode::HotSearch: return "热搜";
     case ViewMode::Menu: return "菜单";
@@ -581,7 +582,7 @@ static void draw_menu(const AppState &state, const Geo &geo) {
             if(!state.recommend_playlists.empty())
                 text += " " + integer((int)state.recommend_playlists.size());
             break;
-        case 8: {
+        case 9: {
             int outstanding = 0;
             for(const DownloadTask &task : state.downloads)
                 if(task.state != DownloadState::Done) outstanding++;
@@ -648,6 +649,41 @@ static void draw_search(const AppState &state, const Geo &geo) {
     if(state.results.empty())
         add_label(g_screen, "输入关键词后按 Enter 搜索", geo.mx, top, g_font, kColDim);
     draw_footer(state, geo, "Enter搜索  ↑↓选歌  A加入 P播放 D下载 C评论");
+}
+
+static void draw_playlist_search(const AppState &state, const Geo &geo) {
+    const int box_h = geo.line_h + ui_px(16);
+    add_rect(g_screen, geo.mx, geo.body_y, geo.w - geo.mx * 2, box_h, kColBarBg);
+    if(!state.playlist_search_list_focus)
+        add_rect(g_screen, geo.mx, geo.body_y + box_h - ui_px(3), geo.w - geo.mx * 2, ui_px(3),
+                 kColAccent);
+    std::string query = state.query;
+    if(typix_ime().active() && !typix_ime().composition().empty())
+        query += " " + typix_ime().composition();
+    add_label(g_screen, fit_text(g_font, query, geo.w - geo.mx * 2 - ui_px(20)),
+              geo.mx + ui_px(10), geo.body_y + ui_px(8), g_font, kColText);
+
+    const int top = geo.body_y + box_h + ui_px(10);
+    const int visible = (geo.foot_rule - ui_px(6) - top) / geo.row_h;
+    const int count = (int)state.playlist_search_results.size();
+    const int start = visible_start(state.selected, count, visible, visible / 2);
+    for(int row = 0; row < visible; row++) {
+        const int index = start + row;
+        if(index < 0 || index >= count) continue;
+        const Playlist &playlist = state.playlist_search_results[index];
+        std::string text = playlist.name;
+        if(playlist.track_count > 0) text += " (" + integer(playlist.track_count) + ")";
+        const int y = top + row * geo.row_h;
+        add_row(g_screen, fit_text(g_font, text, geo.w - geo.mx * 2 - ui_px(16)), geo.mx, y,
+                geo.w - geo.mx * 2, geo.row_h,
+                index == state.selected && state.playlist_search_list_focus);
+        g_hits.push_back({geo.mx, y, geo.w - geo.mx, y + geo.row_h, false, index});
+    }
+    if(state.playlist_search_results.empty())
+        add_label(g_screen, "输入关键词后按 Enter 搜索歌单", geo.mx, top, g_font, kColDim);
+    draw_footer(state, geo, state.playlist_search_list_focus
+                                 ? "Enter打开  ↑↓选择  Back返回搜索"
+                                 : "Enter搜索  ↑↓选择歌单  Back返回");
 }
 
 static void draw_hot_search(const AppState &state, const Geo &geo) {
@@ -718,7 +754,7 @@ static void draw_song_list(const AppState &state, const Geo &geo, const std::vec
                 geo.mx, y, geo.w - geo.mx * 2, geo.row_h, index == state.selected);
         g_hits.push_back({geo.mx, y, geo.w - geo.mx, y + geo.row_h, false, index});
     }
-    draw_footer(state, geo, "A加入 P/OK播放 D下载 C评论");
+    draw_footer(state, geo, "A加入 P播放歌单 Enter单曲 D下载 C评论");
 }
 
 static void draw_comments(const AppState &state, const Geo &geo) {
@@ -1052,6 +1088,7 @@ void ui_render(const AppState &state) {
     case ViewMode::Menu: draw_menu(state, geo); break;
     case ViewMode::Login: draw_login(state, geo); break;
     case ViewMode::Search: draw_search(state, geo); break;
+    case ViewMode::PlaylistSearch: draw_playlist_search(state, geo); break;
     case ViewMode::HotSearch: draw_hot_search(state, geo); break;
     case ViewMode::UserPlaylists:
         draw_playlists(state, geo, state.playlists,

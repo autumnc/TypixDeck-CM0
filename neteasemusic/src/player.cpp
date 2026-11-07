@@ -23,8 +23,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-// 设备上只有这一块 UAC 声卡,它认死的格式就是 48k/S16_LE/立体声(见方案偏离 #6),
-// 所有解码结果都得先重采样到这个采样率。
+// 输出格式钉死 48k/S16_LE/立体声:板载 UAC 只认这一档,小尾巴也认,所有解码结果
+// 都得先重采样到这个采样率。
 namespace {
 
 constexpr int kOutRate = 48000;
@@ -227,6 +227,12 @@ std::string g_filter;
 uint64_t g_filter_gen = 0;
 
 std::atomic<int> g_volume{60};
+// 这一轮播放走的是不是外接小尾巴,打开设备时定下、整轮不变。小尾巴的输出电平
+// 交给它的硬件音量控件,软件增益就不再叠一层(否则同一个百分比会衰减两次)。
+std::atomic<bool> g_usb_dac_out{false};
+// 只在 g_usb_dac_out 为真时有意义;open_output 和 set_volume 都在 app 主线程上,
+// 解码线程不碰它。
+std::string g_dac_pcm;
 std::mutex g_cache_mutex;
 std::string g_cache_dir;
 
@@ -257,6 +263,26 @@ void write_all(AlsaPcm &pcm, const short *samples, size_t count) {
         if(written <= 0) break;
         done += (size_t)written;
     }
+}
+
+// 插着 USB 小尾巴就从小尾巴出声,没插(或者小尾巴打不开,比如插的是个只有录音的
+// 声卡)就退回板载 UAC。在调用线程上开:开不出来是同步失败,调用方要立刻看到。
+std::unique_ptr<AlsaPcm> open_output(std::string &err) {
+    auto pcm = std::make_unique<AlsaPcm>();
+    const std::string dac = alsa_usb_dac_pcm(0);
+    if(!dac.empty() && pcm->open(dac.c_str(), true, kOutRate, kOutChannels, kBufferMs)) {
+        g_dac_pcm = dac;
+        g_usb_dac_out = true;
+        // 开流之前先把硬件音量摆到当前档,别用上一次留下的电平放第一声。
+        alsa_hw_volume_set(g_dac_pcm, g_volume.load());
+        return pcm;
+    }
+    g_usb_dac_out = false;
+    if(!pcm->open(alsa_uac_pcm(0, true).c_str(), true, kOutRate, kOutChannels, kBufferMs)) {
+        err = "打开音频设备失败";
+        return nullptr;
+    }
+    return pcm;
 }
 
 // 「缓冲中」点亮后要连着这么多次读都没等过网络才熄。一次读大概 4096 帧(90ms),
@@ -346,7 +372,9 @@ void decode_loop(Run *run, std::unique_ptr<audio::Decoder> decoder, std::unique_
         const size_t out_frames = out.size() / kOutChannels;
         if(out_frames == 0) continue;
 
-        const double gain = volume_gain(g_volume.load());
+        // 走小尾巴时音量由它的硬件控件负责(见 alsa_hw_volume_set/set_volume),
+        // 软件这边不再衰减,否则两个音量会乘在一起。
+        const double gain = g_usb_dac_out.load() ? 1.0 : volume_gain(g_volume.load());
         for(Biquad &biquad : eq) biquad.run(out.data(), out_frames);
         if(gain != 1.0) {
             for(short &value : out) {
@@ -423,12 +451,9 @@ bool play(const std::string &path, std::string &err, int start_ms) {
     }
 
     // 音频设备在调用线程上开:开不出来是同步失败,调用方要立刻看到(而不是起个
-    // 线程然后界面卡在「正在播放」上)。设备路径按标识找,卡号会变。
-    auto pcm = std::make_unique<AlsaPcm>();
-    if(!pcm->open(alsa_uac_pcm(0, true).c_str(), true, kOutRate, kOutChannels, kBufferMs)) {
-        err = "打开音频设备失败";
-        return false;
-    }
+    // 线程然后界面卡在「正在播放」上)。插着 USB 小尾巴就优先走小尾巴。
+    auto pcm = open_output(err);
+    if(!pcm) return false;
 
     const int rate = decoder->rate();
     const int64_t total_frames = decoder->total_frames();
@@ -595,9 +620,8 @@ bool play_stream(const std::string &url, int64_t song_id, int quality_br, std::s
     if(!stream) return false;
 
     // 和 play() 一样,设备在调用线程上开 —— 开不出来是同步失败,用户要立刻看到。
-    auto pcm = std::make_unique<AlsaPcm>();
-    if(!pcm->open(alsa_uac_pcm(0, true).c_str(), true, kOutRate, kOutChannels, kBufferMs)) {
-        err = "打开音频设备失败";
+    auto pcm = open_output(err);
+    if(!pcm) {
         unlink(part.c_str());
         return false;
     }
@@ -706,6 +730,9 @@ bool set_volume(int percent) {
     if(percent < 0) percent = 0;
     if(percent > 100) percent = 100;
     g_volume = percent;
+    // 小尾巴输出时声音的增益在硬件控件里(见 decode_loop),音量键得直接写过去,
+    // 不然界面上的百分比在变、实际音量不动。
+    if(g_usb_dac_out.load() && !g_dac_pcm.empty()) alsa_hw_volume_set(g_dac_pcm, percent);
     return true;
 }
 

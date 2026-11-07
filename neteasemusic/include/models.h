@@ -33,6 +33,8 @@ enum class ViewMode : uint8_t {
     SimiSong,
     Heartbeat,
     PersonalFm,
+    // 新视图只能追加，前面的编号要和旧版保持兼容。
+    PlaylistSearch,
 };
 
 struct Song {

@@ -450,6 +450,23 @@ bool CloudApi::search(const std::string &keywords, int limit, std::vector<Song> 
     return true;
 }
 
+bool CloudApi::search_playlists(const std::string &keywords, int limit,
+                                std::vector<Playlist> &out, std::string &err) {
+    JsonValue data = JsonValue::object();
+    data.set("s", JsonValue(keywords));
+    data.set("type", JsonValue(1000));
+    data.set("limit", JsonValue(limit));
+    data.set("offset", JsonValue(0));
+    data.set("total", JsonValue(true));
+    data.set("csrf_token", JsonValue(csrf_token()));
+    JsonValue payload;
+    const JsonValue &r = payload;
+    if(!post_weapi("/weapi/search/get", data, payload, err)) return false;
+    if(!check_api_code("搜索歌单", r["code"].asInt(), r["msg"].asString(), err)) return false;
+    out = playlists_from_items(r["result"]["playlists"], limit);
+    return true;
+}
+
 bool CloudApi::hot_search(std::vector<std::string> &out, std::string &err) {
     JsonValue data = JsonValue::object();
     data.set("type", JsonValue(1111));

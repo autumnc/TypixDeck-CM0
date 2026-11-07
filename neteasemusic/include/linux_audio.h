@@ -4,7 +4,7 @@
 #include <string>
 
 // 裸 ALSA(设备上没装 alsa-lib)。只覆盖一件事:以 48k / S16_LE / 立体声打开
-// TypixDeck 那块 UAC 声卡(303a:80c3),往里写或往外读交错样本。
+// 一块 USB 声卡(板载 UAC 或外接小尾巴),往里写或往外读交错样本。
 //
 // 这套 ioctl 的坑见 struct snd_pcm_hw_params 上面那段注释。
 class AlsaPcm {
@@ -48,3 +48,12 @@ std::string alsa_find_pcm(const char *needle, int device, bool playback);
 // TypixDeck 那块 UAC 声卡的 PCM 节点。找不到标识就退回 card 0:卡号确实会变,
 // 但退回一个多半不对的路径,也好过整个功能直接不开。
 std::string alsa_uac_pcm(int device, bool playback);
+
+// 外接 USB 小尾巴(独立 USB DAC)的放音节点,没插时返回空串。判据是驱动的
+// USB-Audio 标识而不是卡号/型号,所以换根尾巴也一样认。
+std::string alsa_usb_dac_pcm(int device);
+
+// 把 0..100 的播放音量写进 pcm_dev 所属声卡的硬件音量控件("PCM Playback
+// Volume",双声道联动)。板载 UAC 的音量归启动器管,这条只给外接小尾巴用 ——
+// 它自己的硬件音量没人调,系统音量键得直接写过去。
+bool alsa_hw_volume_set(const std::string &pcm_dev, int percent);

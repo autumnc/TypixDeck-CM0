@@ -39,7 +39,7 @@
 // 菜单项 —— 和 Go 版的 menuItems 一字不差,顺序也别动:handle_menu_key 按下标分派。
 const char *const kMenuItems[] = {
     "手机号登录", "登录状态", "我的歌单", "每日歌曲", "推荐歌单", "搜索歌曲",
-    "热搜",       "当前队列", "下载队列", "本地音乐", "设置",
+    "搜索歌单",   "热搜",     "当前队列", "下载队列", "本地音乐", "设置",
     // 推荐这三项是这边新加的,只能往后排 —— 上面那些下标 handle_menu_key 是按
     // 值分派的,一个都不能动。
     "猜你喜欢", "心动模式", "相似歌曲",
@@ -348,6 +348,41 @@ static void run_search() {
                 g_state.results = songs;
                 g_state.selected = 0;
                 app_notice(songs.empty() ? "没有结果" : "");
+            }
+            app_invalidate();
+        });
+    });
+}
+
+static void run_playlist_search() {
+    if(!require_online()) return;
+    const std::string query = g_state.query;
+    if(query.empty()) {
+        app_notice("输入关键词后按 Enter 搜索");
+        app_invalidate();
+        return;
+    }
+    g_state.loading = true;
+    app_progress("搜索歌单中...");
+    app_invalidate();
+    run_async([query] {
+        std::vector<Playlist> playlists;
+        std::string err;
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lock(g_api_mutex);
+            ok = g_api->search_playlists(query, 20, playlists, err);
+        }
+        app_post([ok, playlists, err] {
+            g_state.loading = false;
+            if(!ok) {
+                app_notice("搜索歌单失败: " + err);
+            } else {
+                g_state.playlist_search_results = playlists;
+                g_state.selected = 0;
+                // 有结果就把焦点交给列表，方向键可以直接选；没结果留在搜索框继续改。
+                g_state.playlist_search_list_focus = !playlists.empty();
+                app_notice(playlists.empty() ? "没有结果" : "");
             }
             app_invalidate();
         });
@@ -1105,7 +1140,7 @@ static void play_song(const Song &song) {
     play_one(song, false, 0);
 }
 
-static void replace_and_play(const std::vector<Song> &songs) {
+static void replace_and_play(const std::vector<Song> &songs, int start = 0) {
     leave_fm();
     g_queued_failure_attempts = 0;
     g_state.queue = songs;
@@ -1116,7 +1151,8 @@ static void replace_and_play(const std::vector<Song> &songs) {
         return;
     }
     save_queue_state();
-    play_queued_from(0, 0);
+    if(start < 0 || start >= (int)songs.size()) start = 0;
+    play_queued_from(start, 0);
 }
 
 // ── 私人FM ───────────────────────────────────────────────────────────────────
@@ -1302,7 +1338,9 @@ static bool handle_global_key(int key) {
     switch(key) {
     case KEY_LSHIFT_TAP:
         // 只在有文本框的视图里当英文开关;别处轻点左 Shift 就是确认(→ action OK)。
-        if((g_state.mode == ViewMode::Search || g_state.mode == ViewMode::Login) &&
+        if((g_state.mode == ViewMode::Search || g_state.mode == ViewMode::Login ||
+            (g_state.mode == ViewMode::PlaylistSearch &&
+             !g_state.playlist_search_list_focus)) &&
            typix_ime().active()) {
             typix_ime().toggle_english();
             return true;
@@ -1346,10 +1384,11 @@ static void delete_login_text() {
     else utf8_pop_back(g_state.login_captcha);
 }
 
-// 输入法上屏的串往哪儿放:只有搜索和登录两个视图有文本框。
+// 输入法上屏的串往哪儿放:两个搜索视图和登录视图有文本框。
 static void append_ime_text(const std::string &text) {
     if(text.empty()) return;
-    if(g_state.mode == ViewMode::Search) g_state.query += text;
+    if(g_state.mode == ViewMode::Search || g_state.mode == ViewMode::PlaylistSearch)
+        g_state.query += text;
     else if(g_state.mode == ViewMode::Login) append_login_text(text);
 }
 
@@ -1400,6 +1439,75 @@ static bool handle_search_key(Action act, int ch) {
         return true;
     case Action::Search: run_search(); return true;
     case Action::Rune:
+        if(ch == 8 || ch == 127) utf8_pop_back(g_state.query);
+        else if(ch >= 32 && ch < 127) g_state.query.push_back((char)ch);
+        return true;
+    default: return false;
+    }
+}
+
+static bool playlist_search_has_selection() {
+    return g_state.selected >= 0 &&
+           g_state.selected < (int)g_state.playlist_search_results.size();
+}
+
+static bool handle_playlist_search_key(Action act, int ch) {
+    const bool list_focus = g_state.playlist_search_list_focus;
+    const int count = (int)g_state.playlist_search_results.size();
+    switch(act) {
+    case Action::Back:
+        // 组字时先把输入法收掉；列表 → 搜索框 → 上一级菜单，一级一级退。
+        if(typix_ime().composing()) {
+            typix_ime().set_active(false);
+        } else if(list_focus) {
+            g_state.playlist_search_list_focus = false;
+            typix_ime().set_active(true);
+        } else {
+            g_state.mode = ViewMode::Home;
+        }
+        return true;
+    case Action::OK:
+        // 搜索框里 Enter 是搜索；列表里 Enter 是进当前歌单。
+        if(list_focus && playlist_search_has_selection())
+            fetch_playlist_songs(g_state.playlist_search_results[g_state.selected], true,
+                                 ViewMode::PlaylistSearch, nullptr);
+        else
+            run_playlist_search();
+        return true;
+    case Action::Add:
+        if(!list_focus) return true;
+        if(playlist_search_has_selection())
+            fetch_playlist_songs(g_state.playlist_search_results[g_state.selected], false,
+                                 ViewMode::PlaylistSearch,
+                                 [](std::vector<Song> songs) { add_songs(songs); });
+        return true;
+    case Action::Play:
+        if(!list_focus) return true;
+        if(playlist_search_has_selection())
+            fetch_playlist_songs(g_state.playlist_search_results[g_state.selected], false,
+                                 ViewMode::PlaylistSearch,
+                                 [](std::vector<Song> songs) { replace_and_play(songs); });
+        return true;
+    case Action::Clear:
+        if(!list_focus) return true;
+        if(playlist_search_has_selection())
+            show_playlist_comments(g_state.playlist_search_results[g_state.selected]);
+        return true;
+    case Action::Up:
+    case Action::Down: {
+        const int delta = act == Action::Up ? -1 : 1;
+        if(list_focus) {
+            g_state.selected = move_selection(g_state.selected, count, delta);
+        } else if(count > 0) {
+            // 搜索框里按方向键直接进列表。
+            g_state.playlist_search_list_focus = true;
+            g_state.selected = clamp_selection(g_state.selected, count);
+        }
+        return true;
+    }
+    case Action::Search: run_playlist_search(); return true;
+    case Action::Rune:
+        if(list_focus) return true;
         if(ch == 8 || ch == 127) utf8_pop_back(g_state.query);
         else if(ch >= 32 && ch < 127) g_state.query.push_back((char)ch);
         return true;
@@ -1546,20 +1654,26 @@ static bool handle_menu_key(Action act) {
             g_state.mode = ViewMode::Search;
             g_state.notice.clear();
             break;
-        case 6: load_hot_search(); break;
-        case 7:
+        case 6:
+            g_state.mode = ViewMode::PlaylistSearch;
+            g_state.playlist_search_list_focus = false;
+            typix_ime().set_active(true);
+            g_state.notice.clear();
+            break;
+        case 7: load_hot_search(); break;
+        case 8:
             g_state.mode = ViewMode::Playlist;
             if(g_state.selected < 0 && !g_state.queue.empty()) g_state.selected = g_state.current;
             break;
-        case 8: open_download_queue(); break;
-        case 9: load_local_music(); break;
-        case 10:
+        case 9: open_download_queue(); break;
+        case 10: load_local_music(); break;
+        case 11:
             g_state.mode = ViewMode::Settings;
             g_state.notice.clear();
             break;
-        case 11: start_personal_fm(); break;
-        case 12: load_heartbeat(); break;
-        case 13: load_similar_songs(); break;
+        case 12: start_personal_fm(); break;
+        case 13: load_heartbeat(); break;
+        case 14: load_similar_songs(); break;
         default: break;
         }
         return true;
@@ -1695,10 +1809,16 @@ static bool handle_song_list_key(Action act, const std::vector<Song> &songs, Vie
         if(selected_song_of(songs, song)) add_song(song);
         return true;
     }
-    case Action::OK:
-    case Action::Play: {
+    case Action::OK: {
+        // 只放光标这一首,已有的播放列表不动。
         Song song;
         if(selected_song_of(songs, song)) play_song(song);
+        return true;
+    }
+    case Action::Play: {
+        // 整张列表当播放列表,从光标那首开始。
+        if(g_state.selected < 0 || g_state.selected >= (int)songs.size()) return true;
+        replace_and_play(songs, g_state.selected);
         return true;
     }
     case Action::Download: {
@@ -1916,12 +2036,14 @@ static bool route_view(Action act, int ch) {
     if(act == Action::None) return false;
     // 帮助从哪儿都进得去 —— 除了正在打字的那两个视图,那里的 '?' 是正文。
     if(act == Action::Help && g_state.mode != ViewMode::Search &&
+       g_state.mode != ViewMode::PlaylistSearch &&
        g_state.mode != ViewMode::Login) {
         g_state.mode = ViewMode::Help;
         return true;
     }
     switch(g_state.mode) {
     case ViewMode::Search: return handle_search_key(act, ch);
+    case ViewMode::PlaylistSearch: return handle_playlist_search_key(act, ch);
     case ViewMode::Menu: return handle_menu_key(act);
     case ViewMode::Settings: return handle_settings_key(act);
     case ViewMode::Login: return handle_login_key(act, ch);
@@ -1972,10 +2094,12 @@ static void handle_key(int key) {
         app_invalidate();
         return;
     }
-    // 只有那两个打字视图才把键先交给输入法 —— 和 Go 版在 handleSearchKey /
+    // 打字视图才把键先交给输入法 —— 和 Go 版在 handleSearchKey /
     // handleLoginKey 里调 ime.HandleKey 的位置一致。要是全局先问一遍,输入法开着
     // 的时候首页的 'q' 也会被它当编码吃掉,退都退不出去。
-    if(g_state.mode == ViewMode::Search || g_state.mode == ViewMode::Login) {
+    // 搜歌单视图列表有焦点时不算打字视图,方向键/Enter 不能被输入法截走。
+    if(g_state.mode == ViewMode::Search || g_state.mode == ViewMode::Login ||
+       (g_state.mode == ViewMode::PlaylistSearch && !g_state.playlist_search_list_focus)) {
         std::string committed;
         if(typix_ime().handle_key(key, committed)) {
             append_ime_text(committed);
@@ -2009,6 +2133,11 @@ void app_tap_row(int index) {
         return;
     case ViewMode::Menu: g_state.menu_selected = index; break;
     case ViewMode::Settings: g_state.settings_selected = index; break;
+    case ViewMode::PlaylistSearch:
+        // 点歌单行等于把焦点移到列表再 Enter。
+        g_state.playlist_search_list_focus = true;
+        g_state.selected = index;
+        break;
     case ViewMode::Help:
     case ViewMode::Cover:
     case ViewMode::CommentDetail: return;
