@@ -92,6 +92,7 @@ std::string Settings::wlan_interface() const {
     const char *env = getenv("PJOURNAL_WLAN");
     return env && *env ? env : get("wlan_interface", "wlan0");
 }
+bool Settings::wifi_power() const { return get("wifi_power", "1") != "0"; }
 int Settings::backlight_percent() const {
     // 0 等于「没设过」。最低档位是 5%,所以 0 不会跟真实档位撞上。
     int n = atoi(get("backlight", "0").c_str());
@@ -99,3 +100,11 @@ int Settings::backlight_percent() const {
     if(n > 100) n = 100;
     return n;
 }
+
+std::string Settings::imeFuzzy() const { return get("ime_fuzzy", "zcs"); }
+std::string Settings::imePredictMode() const { return get("ime_predict_mode", "always"); }
+bool Settings::imeSentence() const { return get("ime_sentence", "1") != "0"; }
+bool Settings::imeDocContext() const { return get("ime_doc_context", "1") != "0"; }
+bool Settings::imeCandidateHighlight() const { return get("ime_candidate_highlight", "0") == "1"; }
+std::string Settings::letterSelKey() const { return get("letter_sel_key", "off"); }
+bool Settings::imeDebug() const { return get("ime_debug", "0") == "1"; }

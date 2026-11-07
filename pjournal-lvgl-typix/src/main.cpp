@@ -3,6 +3,7 @@
 #include "font_manager.h"
 #include "journal_storage.h"
 #include "linux_console.h"
+#include "linux_ime.h"
 #include "linux_input.h"
 #include "settings.h"
 
@@ -169,7 +170,22 @@ int main() {
     while(!app_ui_should_quit()) {
         app_ui_tick();
         lv_timer_handler();
+        g_linux_ime.flush_user_dict_idle();
         usleep(5000);
+    }
+    g_linux_ime.flush_user_dict_now();
+    if(app_ui_reload_requested()) {
+        // 原地换一份新进程:输入法、字体、主题这些只在启动时读的设置都能干净生效。
+        // 必须 exec 真实路径而不是 /proc/self/exe,否则内核会把 comm 改成 "exe",
+        // 部署脚本的 pkill -x pjournal-lvgl 就找不到进程了。
+        linux_console_restore();
+        char exe[4096] = {};
+        ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+        if(n > 0) {
+            exe[n] = 0;
+            execl(exe, "pjournal-lvgl", (char *)nullptr);
+        }
+        _exit(1);
     }
     // 主循环正常退出来(「回到启动器」/ Ctrl+Q):VT 留在图形模式交给下一个进程,
     // 不切回文字控制台。启动器要的是无缝换屏,中间那一下白闪很扎眼。

@@ -173,6 +173,8 @@ add_executable(pjournal-lvgl
     port/esp32_main/json_utils.cpp
     port/esp32_main/json_parser.cpp
     port/esp32_main/ime/IME.cpp
+    port/esp32_main/ime/yong_pinyin.cpp
+    port/esp32_main/ime/yong_dict.cpp
     ${PJOURNAL_EMBED_OBJS}
 )
 

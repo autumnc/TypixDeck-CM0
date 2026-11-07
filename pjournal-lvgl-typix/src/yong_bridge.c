@@ -31,7 +31,10 @@
 // musl 上 __GLIBC__ 没定义,走的是普通 fstat,所以以前用 zig/musl 静态编的产物不会踩到;
 // 换成在板子上用 glibc 原生编之后才暴露出来。yong 是外部源码树,不好从这边改,就在自己
 // 这层补两个同名强符号顶掉 glibc 那份空壳(可执行文件里的定义优先于 libc 的)。
-#if defined(__GLIBC__) && defined(__GLIBC_PREREQ) && __GLIBC_PREREQ(2, 33)
+// 嵌套写:#if 外层为假时内层整段不展开,musl 下(没有 __GLIBC_PREREQ 这个函数式宏)
+// clang 也不会去解析 __GLIBC_PREREQ(2,33) 而报错。
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 33)
 int __fxstat(int ver, int fd, struct stat *buf) {
     (void)ver;
     return fstat(fd, buf);
@@ -40,6 +43,7 @@ int __xstat(int ver, const char *file, struct stat *buf) {
     (void)ver;
     return stat(file, buf);
 }
+#endif
 #endif
 
 // yong 的数据目录(码表/词库)。编译期这里只当"预置路径"用,默认留空:

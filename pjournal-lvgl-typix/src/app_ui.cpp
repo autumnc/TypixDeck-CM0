@@ -112,12 +112,12 @@ struct Action {
 };
 
 static const Action k_actions[] = {
-    {'p', "提示写作", LV_SYMBOL_FILE, Screen::Editor},
+    {'p', "提示写作", "\xF3\xB0\x8C\xB5", Screen::Editor},      // U+F0335 灯泡
     {'f', "自由写作", LV_SYMBOL_KEYBOARD, Screen::Editor},
-    {'v', "查看过往日记", LV_SYMBOL_LIST, Screen::Browser},
+    {'v', "查看过往日记", "\xEF\x80\xAD", Screen::Browser},      // U+F02D 书
     {'w', "同步WebDAV", LV_SYMBOL_UPLOAD, Screen::Sync},
-    {'t', "写作计划", LV_SYMBOL_OK, Screen::Gtd},
-    {'o', "大纲写作", LV_SYMBOL_DIRECTORY, Screen::Outline},
+    {'t', "写作计划", "\xEE\x9A\x9C", Screen::Gtd},             // U+E69C 勾选框
+    {'o', "大纲写作", "\xF3\xB0\x88\x9A", Screen::Outline},      // U+F021A 便签
     {'s', "设置", LV_SYMBOL_SETTINGS, Screen::Settings},
 };
 
@@ -134,6 +134,9 @@ static Screen g_prev_screen = Screen::Main;
 // 子界面。设置里改完东西按 Esc 要回到这里。
 static Screen g_settings_return = Screen::Main;
 static int g_main_sel = 0;
+// 主菜单图标放不下一屏时,第一个可见项的索引(横向滚动窗口)。g_main_sel 是
+// main_action_indices() 里的下标,不是 k_actions 的下标。
+static int g_main_top = 0;
 static int g_browser_sel = 0;
 static int g_history_sel = 0;
 static int g_history_scroll = 0;
@@ -477,6 +480,7 @@ static std::string g_sync_message;
 static bool g_sync_done = false;
 // 输入线程里按 Q 会直接写它,主循环每 5ms 读一次,必须是原子量
 static std::atomic<bool> g_should_quit{false};
+static std::atomic<bool> g_reload_requested{false};
 static lv_font_t *g_ui_font = nullptr;
 static lv_font_t *g_icon_font = nullptr;
 static lv_font_t *g_cal_font = nullptr;  // 月历专用,字号按剩余高度反推,见 calendar_font_size()
@@ -486,6 +490,17 @@ static lv_font_t *g_editor_italic_font = nullptr;  // 真斜体字体;未配置�
 static lv_font_t *g_editor_faux_italic = nullptr;  // 正文路径 + FreeType 斜切,伪斜体免费
 static lv_font_t *g_ime_font = nullptr;  // 候选条字号独立于正文,由设置里的输入法字号决定
 static const lv_font_t *g_current_font = nullptr;
+
+// 主菜单当前该显示的 k_actions 下标。「查看过往日记」在没有日记时跳过。
+static std::vector<int> main_action_indices(bool has_entries) {
+    std::vector<int> idx;
+    const int n = (int)(sizeof(k_actions) / sizeof(k_actions[0]));
+    for(int i = 0; i < n; ++i) {
+        if(k_actions[i].key == 'v' && !has_entries) continue;
+        idx.push_back(i);
+    }
+    return idx;
+}
 
 // 正文行距。着重号画在字脚下面,行挨太紧会蹭到下一行,必须留出余量。
 static constexpr int k_md_line_space = 6;
@@ -2221,6 +2236,7 @@ static void draw_file_panel() {
 
 static std::string editor_ime_text() {
     if(!g_linux_ime.active()) return "EN";
+    if(g_linux_ime.delete_mode()) return "[删]";
     if(g_linux_ime.english()) return "[英]";
     // [输入法名首字]:雾凇拼音 → [雾]、yong 的永码 → [永]。内置输入法没有方案概念
     // (schema_name() 空串),退回原来的 [中]。
@@ -2252,14 +2268,20 @@ static void ime_bar_layout_horizontal(int x, int y, int max_w) {
     g_linux_ime.set_page_size(kImeCandPerPage);
 
     std::string head = g_linux_ime.composition();
+    std::string mode = g_linux_ime.mode_label();   // [删]/[联]/[两]
+    if(!mode.empty()) head = head.empty() ? mode : mode + " " + head;
     const auto &c = g_linux_ime.candidates();
     int hi = g_linux_ime.highlight_index();
+    // 字母选字待选时序号画成 q./w./e. …(只认前 9 条,画什么就得按什么)
+    bool letter_sel = g_linux_ime.letter_select_armed();
+    std::string sel_keys = letter_sel ? g_linux_ime.letter_sel_keys() : std::string();
     std::string s;
     g_ime_cand_spans.clear();
     int span_x = 0;
     int space_w = f ? (int)lv_text_get_width(" ", 1, f, 0) : 0;
     for(size_t i = 0; i < c.size(); ++i) {
-        std::string part = std::to_string((int)i + 1) + "." + c[i];
+        std::string part = (letter_sel && i < sel_keys.size()) ? std::string(1, sel_keys[i]) + "." + c[i]
+                                                               : std::to_string((int)i + 1) + "." + c[i];
         if((int)i == hi) part = "[" + part + "]";
         if(!s.empty()) s += " ";
         s += part;
@@ -2306,13 +2328,18 @@ static void ime_bar_layout_vertical() {
     g_linux_ime.set_page_size(kRows);
 
     std::string head = g_linux_ime.composition();
+    std::string mode = g_linux_ime.mode_label();   // [删]/[联]/[两]
+    if(!mode.empty()) head = head.empty() ? mode : mode + " " + head;
     const auto &c = g_linux_ime.candidates();
     int hi = g_linux_ime.highlight_index();
+    bool letter_sel = g_linux_ime.letter_select_armed();
+    std::string sel_keys = letter_sel ? g_linux_ime.letter_sel_keys() : std::string();
     int wmax = f ? (int)lv_text_get_width(head.c_str(), (uint32_t)head.size(), f, 0) : 0;
     std::string s;
     g_ime_cand_spans.clear();
     for(size_t i = 0; i < c.size(); ++i) {
-        std::string part = std::to_string((int)i + 1) + "." + c[i];
+        std::string part = (letter_sel && i < sel_keys.size()) ? std::string(1, sel_keys[i]) + "." + c[i]
+                                                               : std::to_string((int)i + 1) + "." + c[i];
         if((int)i == hi) part = "[" + part + "]";
         if(!s.empty()) s += "\n";
         s += part;
@@ -2591,30 +2618,61 @@ static void render_main() {
                                 0, mc.stats_y, screen_w(), ui_px(32));
     lv_obj_set_style_text_align(stats, LV_TEXT_ALIGN_CENTER, 0);
 
-    lv_obj_t *sep = box_raw(g_root, 40, mc.sep_y, 944, 2);
+    lv_obj_t *sep = box_raw(g_root, 40, mc.sep_y, screen_w() - 80, 2);
     lv_obj_set_style_border_width(sep, 0, 0);
-    int visible = total > 0 ? 7 : 6;
-    if(g_main_sel >= visible) g_main_sel = visible - 1;
-    int slot = screen_w() / visible;
+    std::vector<int> acts = main_action_indices(total > 0);
+    const int count = (int)acts.size();
+    if(g_main_sel >= count) g_main_sel = count - 1;
+    if(g_main_sel < 0) g_main_sel = 0;
+
+    // 一屏放得下几个:按图标宽 + 间距算,两侧各留一条提示箭头的位置。
     int icon_w = ui_px(84);
-    if(icon_w > slot - ui_px(4)) icon_w = slot - ui_px(4);
-    for(int i = 0; i < visible; ++i) {
-        int action_idx = (total > 0 || i < 2) ? i : i + 1;
-        const Action &a = k_actions[action_idx];
-        int cx = i * slot + slot / 2;
-        lv_obj_t *icon = box_raw(g_root, cx - icon_w / 2, mc.icon_y, icon_w, mc.icon_h, i == g_main_sel);
-        tap_on(icon, [i](int, int) { g_main_sel = i; handle_key('\n'); });
+    int gap = ui_px(16);
+    int chev_w = ui_px(28);
+    int side = chev_w + ui_px(8);
+    int per = (screen_w() - 2 * side) / (icon_w + gap);
+    if(per < 1) per = 1;
+    if(per > count) per = count;
+    // 选中项始终滚在窗口内
+    if(g_main_sel < g_main_top) g_main_top = g_main_sel;
+    if(g_main_sel >= g_main_top + per) g_main_top = g_main_sel - per + 1;
+    if(g_main_top > count - per) g_main_top = count - per;
+    if(g_main_top < 0) g_main_top = 0;
+
+    const int shown = per < count ? per : count;
+    int row_w = shown * icon_w + (shown - 1) * gap;
+    int start_x = (screen_w() - row_w) / 2;
+    for(int i = 0; i < shown; ++i) {
+        const int sel_i = g_main_top + i;
+        const Action &a = k_actions[acts[sel_i]];
+        const char *sym_txt = a.symbol;
+        int cx = start_x + i * (icon_w + gap) + icon_w / 2;
+        lv_obj_t *icon = box_raw(g_root, cx - icon_w / 2, mc.icon_y, icon_w, mc.icon_h, sel_i == g_main_sel);
+        tap_on(icon, [sel_i](int, int) { g_main_sel = sel_i; handle_key('\n'); });
         lv_obj_set_style_border_width(icon, 0, 0);
         lv_obj_set_style_pad_all(icon, 0, 0);
         // 图标字号大,PUA 字形在字宽里靠左、墨迹还可能比字宽宽,得铺满框再按墨迹居中
-        lv_obj_t *sym = label_raw(icon, a.symbol, 0, 0, icon_w);
+        lv_obj_t *sym = label_raw(icon, sym_txt, 0, 0, icon_w);
         if(g_icon_font) lv_obj_set_style_text_font(sym, g_icon_font, 0);
         lv_obj_set_style_text_align(sym, LV_TEXT_ALIGN_CENTER, 0);
-        center_ink(sym, a.symbol);
-        if(i == g_main_sel) lv_obj_set_style_text_color(sym, g_theme.bg, 0);
+        center_ink(sym, sym_txt);
+        if(sel_i == g_main_sel) lv_obj_set_style_text_color(sym, g_theme.bg, 0);
     }
-    int sel_idx = (total > 0 || g_main_sel < 2) ? g_main_sel : g_main_sel + 1;
-    lv_obj_t *hint = label_raw(g_root, std::string("[") + k_actions[sel_idx].key + "] " + k_actions[sel_idx].title,
+    // 两侧的「还有内容」提示。箭头本身用界面字体,垂直居中在图标带里。
+    if(per < count) {
+        int lh = lv_font_get_line_height(g_ui_font ? g_ui_font : LV_FONT_DEFAULT);
+        int cy = mc.icon_y + (mc.icon_h - lh) / 2;
+        if(g_main_top > 0) {
+            lv_obj_t *l = label_raw(g_root, LV_SYMBOL_LEFT, ui_px(4), cy, chev_w, lh);
+            lv_obj_set_style_text_color(l, g_theme.muted, 0);
+        }
+        if(g_main_top + per < count) {
+            lv_obj_t *r = label_raw(g_root, LV_SYMBOL_RIGHT, screen_w() - chev_w - ui_px(4), cy, chev_w, lh);
+            lv_obj_set_style_text_color(r, g_theme.muted, 0);
+        }
+    }
+    const Action &sel_action = k_actions[acts[g_main_sel]];
+    lv_obj_t *hint = label_raw(g_root, std::string("[") + sel_action.key + "] " + sel_action.title,
                                0, mc.hint_y, screen_w(), ui_px(34));
     lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
     draw_status_bar(main_status_text(), true);
@@ -4216,8 +4274,20 @@ static std::vector<std::pair<std::string, std::string>> setting_options(const st
                 {"typewriter_focus", "打字机聚焦"}};
     if(k == "vertical_ref_line_style")
         return {{"solid", "实线"}, {"dash", "虚线"}, {"dot", "点状虚线"}};
+    // 内置输入法选项。值与键名和 ESP32 版一致(见 Settings::imeFuzzy 等)。
+    if(k == "ime_fuzzy")
+        return {{"zcs", "z/zh c/ch s/sh"},
+                {"zcs,nl", "+ n/l"},
+                {"zcs,eneng,ining", "+ 前后鼻音"},
+                {"all", "全部"},
+                {"off", "关闭"}};
+    if(k == "ime_predict_mode") return {{"always", "总是"}, {"space", "空格后"}, {"off", "关闭"}};
+    if(k == "letter_sel_key")
+        return {{"tab", "Tab键"}, {"lctrl", "左Ctrl"}, {"lwin", "左Win"}, {"lalt", "左Alt"},
+                {"ralt", "右Alt"}, {"rwin", "右Win"}, {"rctrl", "右Ctrl"}, {"off", "关闭"}};
     if(k == "md_render" || k == "first_line_indent" || k == "version_history" ||
-       k == "auto_save" || k == "recovery_draft" || k == "vertical_ref_line")
+       k == "auto_save" || k == "recovery_draft" || k == "vertical_ref_line" ||
+       k == "ime_sentence" || k == "ime_doc_context" || k == "ime_candidate_highlight")
         return {{"1", "开"}, {"0", "关"}};
     if(k == "font_size" || k == "ime_font_size" || k == "ui_font_size") {
         // 界面字号只在 24..60 之间步进:再小状态栏都读不清,再大 768 高的屏摆不下
@@ -4252,6 +4322,13 @@ static std::vector<std::pair<std::string, std::string>> setting_options(const st
     return {};
 }
 
+// 枚举值 → 显示名(设置列表里那一列用)。找不到就原样显示存值。
+static std::string setting_option_label(const std::string &k, const std::string &v) {
+    for(const auto &o : setting_options(k))
+        if(o.first == v) return o.second;
+    return v;
+}
+
 static std::string setting_current_value(const std::string &k) {
     if(k == "theme") return g_settings.theme();
     if(k == "backlight") return std::to_string(backlight_nearest_level(backlight_display_percent()));
@@ -4264,6 +4341,12 @@ static std::string setting_current_value(const std::string &k) {
     if(k == "font_bold_file") return g_settings.font_bold_file();
     if(k == "font_italic_file") return g_settings.font_italic_file();
     if(k == "input_mode") return g_settings.input_mode();
+    if(k == "ime_fuzzy") return g_settings.imeFuzzy();
+    if(k == "ime_predict_mode") return g_settings.imePredictMode();
+    if(k == "letter_sel_key") return g_settings.letterSelKey();
+    if(k == "ime_sentence") return g_settings.imeSentence() ? "1" : "0";
+    if(k == "ime_doc_context") return g_settings.imeDocContext() ? "1" : "0";
+    if(k == "ime_candidate_highlight") return g_settings.imeCandidateHighlight() ? "1" : "0";
     if(k == "editor_orientation") return editor_vertical() ? "vertical" : "horizontal";
     if(k == "editor_mode") return g_settings.editor_mode();
     if(k == "vertical_ref_line_style") return g_settings.vertical_reference_line_style();
@@ -4295,6 +4378,8 @@ static void setting_apply(const std::string &k, const std::string &v) {
     }
     if(k == "font_file" || k == "font_bold_file" || k == "font_italic_file") app_ui_reload_font();
     if(k == "backlight") backlight_set_percent(atoi(v.c_str()));
+    // 输入法设置改了要立即生效,不能让用户重启(模糊音缓存/整句等快照都在 IME 里)
+    g_linux_ime.reload_settings();
     // 关掉打字音效、或者离开打字机模式,都把放音设备和排队的声收掉(ESP32 版同此)
     if(k == "click_enabled" && v == "0") typing_click_release();
     if(k == "editor_mode" && !editor_typewriter()) typing_click_release();
@@ -4355,6 +4440,12 @@ static std::vector<SetItem> settings_items() {
         {"webdav_dir", "远程目录",
          g_settings.get("webdav_dir", "").empty() ? "(默认 journal)" : g_settings.get("webdav_dir", "")},
         {"input_mode", "输入法", input},
+        {"ime_fuzzy", "拼音模糊音", setting_option_label("ime_fuzzy", g_settings.imeFuzzy())},
+        {"ime_predict_mode", "联想候选", setting_option_label("ime_predict_mode", g_settings.imePredictMode())},
+        {"letter_sel_key", "字母选字按键", setting_option_label("letter_sel_key", g_settings.letterSelKey())},
+        {"ime_sentence", "整句候选", g_settings.imeSentence() ? "开" : "关"},
+        {"ime_doc_context", "正文词优先", g_settings.imeDocContext() ? "开" : "关"},
+        {"ime_candidate_highlight", "候选高亮", g_settings.imeCandidateHighlight() ? "开" : "关"},
         {"wifi", "WiFi管理", g_wifi.status().connected ? ("已连接 " + g_wifi.status().ssid) : "未连接"},
         {"md_render", "Markdown渲染", g_settings.markdown_render() ? "开" : "关"},
         {"first_line_indent", "首行缩进", g_settings.first_line_indent() ? "开" : "关"},
@@ -4400,11 +4491,13 @@ static std::vector<SetItem> settings_items() {
     // Key 存在 ~/.typix-voice/config/ 下,设置项在启动器的小智页。
     v.push_back({"dict", "词库管理",
                  "固定 " + std::to_string(ime.userDictSize(IME::FIXED_DICT)) + " / 动态 " +
-                     std::to_string(ime.userDictSize(IME::DYNAMIC_DICT))});
+                     std::to_string(ime.userDictSize(IME::DYNAMIC_DICT)) + " / 联想 " +
+                     std::to_string(ime.userDictSize(IME::PREDICT_DICT))});
     v.push_back({"file_mgr", "文件管理",
                  file_manager_server_running() ? ("运行中 :" + std::to_string(file_manager_server_get_port()))
                                                : "已停止"});
     v.push_back({"file_mgr_token", "文件管理密码", g_settings.get("file_mgr_token", "").empty() ? "" : "******"});
+    v.push_back({"reload", "重新加载", "应用输入法等更改"});
     return v;
 }
 
@@ -4561,7 +4654,15 @@ static std::string dict_trim(const std::string &s) {
 }
 
 static const char *dict_kind_label(int kind) {
-    return kind == IME::FIXED_DICT ? "固定词库" : "动态词库";
+    if(kind == IME::FIXED_DICT) return "固定词库";
+    if(kind == IME::PREDICT_DICT) return "联想词库";
+    return "动态词库";
+}
+
+static int dict_kind_limit(int kind) {
+    if(kind == IME::DYNAMIC_DICT) return 5000;
+    if(kind == IME::PREDICT_DICT) return 2000;
+    return 1000;
 }
 
 static void dict_reload() {
@@ -4593,7 +4694,13 @@ static void render_dict() {
         lv_obj_t *l1 = label(r1, "动态词库", 6, 10, 988, 34);
         lv_label_set_long_mode(l1, LV_LABEL_LONG_CLIP);
         if(g_dict_sel == 1) lv_obj_set_style_text_color(l1, g_theme.bg, 0);
-        label(g_root, "固定词库长期保留；动态词库由输入法自动积累，超限后淘汰旧词。", 8, 220, 1008, 68);
+        lv_obj_t *r2 = box(g_root, 8, 200, 1008, 56, g_dict_sel == 2);
+        tap_on(r2, [](int, int) { g_dict_sel = 2; handle_key('\n'); });
+        lv_obj_t *l2 = label(r2, "联想词库", 6, 10, 988, 34);
+        lv_label_set_long_mode(l2, LV_LABEL_LONG_CLIP);
+        if(g_dict_sel == 2) lv_obj_set_style_text_color(l2, g_theme.bg, 0);
+        label(g_root, "固定词库长期保留；动态词库由输入法自动积累，超限后淘汰旧词；联想词库记录上文与联想词。",
+              8, 284, 1008, 68);
         draw_status_bar("↑↓选择  Enter进入  Esc返回");
         return;
     }
@@ -4609,7 +4716,9 @@ static void render_dict() {
         lv_group_focus_obj(g_dict_text);
         create_ime_bar();
         update_ime_bar();
-        label(g_root, "格式: 编码 空格 候选词，例如 aaa 好", 8, 156, 1008, 34);
+        label(g_root, g_dict_kind == IME::PREDICT_DICT ? "格式: 上文 空格 联想词，例如 输入法 设置"
+                                                       : "格式: 编码 空格 候选词，例如 aaa 好",
+              8, 156, 1008, 34);
         draw_status_bar("Enter确定  Esc取消");
         return;
     }
@@ -4632,11 +4741,11 @@ static void render_dict() {
     }
 
     std::string title = std::string(dict_kind_label(g_dict_kind)) + " " + std::to_string(g_dict_entries.size()) + "/" +
-                        (g_dict_kind == IME::FIXED_DICT ? "500" : "1000");
+                        std::to_string(dict_kind_limit(g_dict_kind));
     if(!g_dict_query.empty()) title += "  检索: " + g_dict_query;
     label(g_root, title, 8, 8, 1008, 32);
-    label(g_root, "编码", 18, 44, 180, 28);
-    label(g_root, "候选词", 232, 44, 620, 28);
+    label(g_root, g_dict_kind == IME::PREDICT_DICT ? "上文" : "编码", 18, 44, 180, 28);
+    label(g_root, g_dict_kind == IME::PREDICT_DICT ? "联想词" : "候选词", 232, 44, 620, 28);
     label(g_root, "频次", 872, 44, 120, 28);
 
     int visible = visible_rows_from(78, 50);
@@ -5164,15 +5273,24 @@ static void insert_utf8(const std::string &s) {
 }
 
 static void handle_main(int key) {
-    int visible = g_journal.total_entries() > 0 ? 7 : 6;
+    const std::vector<int> acts = main_action_indices(g_journal.total_entries() > 0);
+    const int count = (int)acts.size();
+    if(g_main_sel >= count) g_main_sel = count - 1;
+    if(g_main_sel < 0) g_main_sel = 0;
     int prev = g_main_sel;
-    if(key == KEY_LEFT || key == KEY_UP || key == 'h' || key == 'k') g_main_sel = (g_main_sel + visible - 1) % visible;
-    else if(key == KEY_RIGHT || key == KEY_DOWN || key == 'l' || key == 'j') g_main_sel = (g_main_sel + 1) % visible;
-    else {
+    // 左右在两端是夹紧,不循环 —— 横向滚动时循环会让人分不清从哪头进来的。
+    if(key == KEY_LEFT || key == KEY_UP || key == 'h' || key == 'k') {
+        if(g_main_sel > 0) --g_main_sel;
+    } else if(key == KEY_RIGHT || key == KEY_DOWN || key == 'l' || key == 'j') {
+        if(g_main_sel + 1 < count) ++g_main_sel;
+    } else if(key == KEY_HOME) {
+        g_main_sel = 0;
+    } else if(key == KEY_END) {
+        g_main_sel = count - 1;
+    } else {
         char ch = key >= 'A' && key <= 'Z' ? key + 32 : key;
-        for(int i = 0; i < visible; ++i) {
-            int idx = (g_journal.total_entries() > 0 || i < 2) ? i : i + 1;
-            if(k_actions[idx].key == ch) {
+        for(int i = 0; i < count; ++i) {
+            if(k_actions[acts[i]].key == ch) {
                 g_main_sel = i;
                 key = '\n';
                 break;
@@ -5180,8 +5298,7 @@ static void handle_main(int key) {
         }
     }
     if(key == '\n' || key == '\r') {
-        int idx = (g_journal.total_entries() > 0 || g_main_sel < 2) ? g_main_sel : g_main_sel + 1;
-        const Action &a = k_actions[idx];
+        const Action &a = k_actions[acts[g_main_sel]];
         if(a.key == 'p') { g_quick_slot = -1; g_file_edit_path.clear(); g_prompt = random_builtin_prompt(); g_edit_file.clear(); goto_screen(Screen::Editor); return; }
         if(a.key == 'f') { g_quick_slot = -1; g_file_edit_path.clear(); g_prompt.clear(); g_edit_file.clear(); goto_screen(Screen::Editor); return; }
         if(a.key == 'v') { g_browser_sel = 0; goto_screen(Screen::Browser); return; }
@@ -5342,6 +5459,7 @@ static void handle_settings(int key) {
     if(key == '\n' || key == '\r' || key == KEY_RIGHT || key == KEY_LEFT) {
         const SetItem &it = items[g_settings_sel];
         const std::string &k = it.key;
+        if(k == "reload") { app_ui_request_reload(); return; }
         if(k == "wifi") {
             g_wifi_entries.clear();
             g_wifi_saved_entries.clear();
@@ -7166,7 +7284,8 @@ static void handle_dict(int key) {
                 std::string word = sp == std::string::npos ? "" : dict_trim(s.substr(sp + 1));
                 if(code.empty() || word.empty()) msg = "格式应为: 编码 空格 候选词";
                 else if(!ime.addUserDictEntry((IME::UserDictKind)g_dict_kind, code, word))
-                    msg = "添加失败: 候选词至少一个汉字";
+                    msg = g_dict_kind == IME::PREDICT_DICT ? "添加失败: 上文和联想词都要是 1~4 个汉字"
+                                                           : "添加失败: 候选词至少一个汉字";
                 else {
                     msg = "已添加 " + code + " " + word;
                     g_dict_query.clear();
@@ -7193,9 +7312,10 @@ static void handle_dict(int key) {
 
     if(g_dict_mode == DictMode::Choose) {
         if(key == 'q' || key == 'Q' || key == 27) { goto_screen(Screen::Settings); return; }
-        if(key == KEY_UP || key == 'k' || key == KEY_DOWN || key == 'j') g_dict_sel = 1 - g_dict_sel;
+        if(key == KEY_UP || key == 'k') g_dict_sel = (g_dict_sel + 2) % 3;
+        else if(key == KEY_DOWN || key == 'j') g_dict_sel = (g_dict_sel + 1) % 3;
         else if(key == '\n' || key == '\r') {
-            g_dict_kind = g_dict_sel == 0 ? IME::FIXED_DICT : IME::DYNAMIC_DICT;
+            g_dict_kind = (IME::UserDictKind)g_dict_sel;
             g_dict_sel = 0;
             g_dict_scroll = 0;
             g_dict_selected.clear();
@@ -7219,10 +7339,10 @@ static void handle_dict(int key) {
     }
     if((key == KEY_DOWN || key == 'j') && g_dict_sel < total - 1) { g_dict_sel++; render(); return; }
     if((key == KEY_UP || key == 'k') && g_dict_sel > 0) { g_dict_sel--; render(); return; }
-    if(key == KEY_PAGE_DOWN) { g_dict_sel = std::min(total - 1, g_dict_sel + 9); render(); return; }
+    if(key == KEY_PAGE_DOWN && total > 0) { g_dict_sel = std::min(total - 1, g_dict_sel + 9); render(); return; }
     if(key == KEY_PAGE_UP) { g_dict_sel = std::max(0, g_dict_sel - 9); render(); return; }
     if(key == '\t') {
-        g_dict_kind = g_dict_kind == IME::FIXED_DICT ? IME::DYNAMIC_DICT : IME::FIXED_DICT;
+        g_dict_kind = (g_dict_kind + 1) % 3;
         g_dict_sel = 0;
         g_dict_scroll = 0;
         g_dict_selected.clear();
@@ -9192,6 +9312,20 @@ static std::string editor_list_continue() {
     return "\n" + lead + cur.substr((size_t)m.start, 1) + " ";  // 保留 -/*/+
 }
 
+// 喂给输入法的"文档上下文":光标之前的正文尾部,最多 640 字节(约 200 个汉字)。
+// 只取光标之前的内容 —— 后面还没写的不算上下文;截断点回退到 UTF-8 字边界。
+static std::string editor_ime_context_text() {
+    if(!g_editor) return std::string();
+    const char *t = lv_textarea_get_text(g_editor);
+    if(!t) return std::string();
+    std::string all(t);
+    size_t end = (size_t)editor_caret_byte();
+    if(end > all.size()) end = all.size();
+    size_t start = end > 640 ? end - 640 : 0;
+    while(start < end && ((unsigned char)all[start] & 0xC0) == 0x80) ++start;
+    return all.substr(start, end - start);
+}
+
 static void handle_editor_keys(int key) {
     if(handle_file_panel_key(key)) return;
     if(g_editor_exit_asking) {
@@ -9277,12 +9411,20 @@ static void handle_editor_keys(int key) {
         return;
     }
     std::string ime_out;
+    // 组字前把光标前的正文尾部喂给输入法,正文里出现过的词会小幅加分。
+    if(g_linux_ime.active() && !g_linux_ime.composing())
+        g_linux_ime.set_document_context(editor_ime_context_text());
     if(g_linux_ime.handle_key(key, ime_out)) {
         if(!ime_out.empty()) {
             if(g_ed_sel_anchor >= 0) editor_delete_selection();
             else editor_record_undo();
             lv_textarea_add_text(g_editor, ime_out.c_str());
         }
+        std::string ime_status = g_linux_ime.take_status_message();
+        if(!ime_status.empty()) set_status(ime_status);
+        // 刚上屏的词也要立刻进文档上下文(同一篇里再打同一个人名/术语就该排前面)
+        if(!ime_out.empty() && g_linux_ime.active() && !g_linux_ime.composing())
+            g_linux_ime.set_document_context(editor_ime_context_text());
         // 打字音,中文音效触发三档:key=每个被输入法吃掉的键一声(组字时打拼音也响)、
         // count=上屏按字数连响、single=上屏一声
         if(typing_click_on()) {
@@ -9296,6 +9438,14 @@ static void handle_editor_keys(int key) {
                 typing_click_play(1);
             }
         }
+        update_ime_bar();
+        return;
+    }
+    // Ctrl+D:输入法开着时切"删除模式"——下次上屏的候选从用户词库里删掉。
+    if(key == 0x04 && g_linux_ime.active()) {
+        g_linux_ime.toggle_delete_mode();
+        std::string msg = g_linux_ime.take_status_message();
+        set_status(msg.empty() ? "删除模式" : msg);
         update_ime_bar();
         return;
     }
@@ -9408,6 +9558,8 @@ static void handle_editor_keys(int key) {
     else if(key == 8 || key == 127) {
         if(g_ed_sel_anchor >= 0) editor_delete_selection();
         else { editor_record_undo(); lv_textarea_delete_char(g_editor); }
+        // 联想/学习上下文跟着正文回退
+        if(g_linux_ime.active()) g_linux_ime.handle_host_backspace();
     } else if(key == '\n' || key == '\r') {
         if(g_ed_sel_anchor >= 0) {
             editor_delete_selection();
@@ -9576,6 +9728,19 @@ void app_ui_create() {
 
 bool app_ui_should_quit() {
     return g_should_quit;
+}
+
+void app_ui_request_reload() {
+    g_reload_requested = true;
+    g_should_quit = true;
+}
+
+bool app_ui_reload_requested() {
+    return g_reload_requested;
+}
+
+void app_ui_return_to_main() {
+    goto_screen(Screen::Main);
 }
 
 void app_ui_tick() {
