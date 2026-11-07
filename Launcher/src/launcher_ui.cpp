@@ -968,6 +968,7 @@ static const SetItem k_set_items[] = {
     {"style", "图标排列"},
     {"screen_off", "自动关屏"},
     {"music_bg", "音乐后台播放"},
+    {"wifi_power", "WiFi 开关"},
     {"wifi", "WiFi 管理"},
     {"xz", "小智"},
 };
@@ -990,6 +991,7 @@ static std::string setting_current(const std::string &key) {
     // 0 = 永不关屏。没设过也是 0,和这次加功能之前的行为一致。
     if(key == "screen_off") return g_settings.get("screen_off_minutes", "0");
     if(key == "music_bg") return g_settings.get("music_background", "0");
+    if(key == "wifi_power") return g_wifi.powered() ? "1" : "0";
     return std::string();
 }
 
@@ -1006,6 +1008,10 @@ static std::string setting_display(const std::string &key) {
         return minutes > 0 ? std::to_string(minutes) + " 分钟" : std::string("永不关屏");
     }
     if(key == "music_bg") return g_settings.get("music_background", "0") == "1" ? "开" : "关";
+    if(key == "wifi_power") {
+        if(!g_wifi.power_control_available()) return "不支持";
+        return g_wifi.powered() ? "开" : "关";
+    }
     if(key == "wifi") {
         const WifiStatus &st = wifi_status_cached();
         return st.connected ? ("已连接 " + st.ssid) : std::string("未连接");
@@ -1044,6 +1050,12 @@ static std::vector<std::pair<std::string, std::string>> setting_options(const st
     } else if(key == "music_bg") {
         o.push_back({"1", "开"});
         o.push_back({"0", "关"});
+    } else if(key == "wifi_power") {
+        // 没有 rkwifi 掉电口的机器不给这个开关,列表为空,点了也没反应
+        if(g_wifi.power_control_available()) {
+            o.push_back({"1", "开"});
+            o.push_back({"0", "关"});
+        }
     }
     return o;
 }
@@ -1077,6 +1089,15 @@ static void setting_apply(const std::string &key, const std::string &value) {
     if(key == "music_bg") {
         // 网易云每次退出时才读这个键,所以同样是写完就生效,不用重启启动器。
         g_settings.set("music_background", value);
+        render();
+    }
+    if(key == "wifi_power") {
+        std::string msg;
+        const bool on = value == "1";
+        if(g_wifi.set_power(on, msg)) {
+            g_settings.set("wifi_power", value);
+            wifi_status_invalidate();
+        }
         render();
     }
 }

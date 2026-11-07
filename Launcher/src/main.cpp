@@ -6,6 +6,7 @@
 #include "linux_console.h"
 #include "linux_input.h"
 #include "settings.h"
+#include "wifi_manager.h"
 
 #include <lvgl.h>
 #include <src/drivers/display/fb/lv_linux_fbdev.h>
@@ -143,6 +144,11 @@ static int run_ui() {
     // 存过档位才去动硬件;没设过就保留系统开机时给的那个亮度
     int backlight = g_settings.backlight_percent();
     if(backlight > 0) backlight_set_percent(backlight);
+    // 用户上次关了 WiFi 电源:开机服务会重新上电,这里按设置再关一次
+    if(g_wifi.power_control_available() && !g_settings.wifi_power()) {
+        std::string ignored;
+        g_wifi.set_power(false, ignored);
+    }
     scan_fonts();
 
     lv_init();
