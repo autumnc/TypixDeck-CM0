@@ -7,6 +7,7 @@
 
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace term {
 
@@ -28,26 +29,35 @@ std::string basename_of(const std::string &path) {
     return slash == std::string::npos ? path : path.substr(slash + 1);
 }
 
+// 只列含中文的字体:终端里的输出大半是中文,NF-Mono 这类纯拉丁字体会让 BMP 汉字
+// 全成豆腐(FontManager 的回退链只补生僻平面和符号,不含 BMP 中文)。
+std::vector<const FontInfo *> visible_fonts() {
+    std::vector<const FontInfo *> out;
+    for(const auto &f : g_fonts.fonts())
+        if(g_fonts.supports_cjk(f.path)) out.push_back(&f);
+    return out;
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------ 取值
 
-int SettingsUi::font_choice_count() const { return 1 + (int)g_fonts.fonts().size(); }
+int SettingsUi::font_choice_count() const { return 1 + (int)visible_fonts().size(); }
 
 int SettingsUi::font_choice_index(int row) const {
     const TermSettings &s = term_settings();
     const std::string &p =
         row == RowFont ? s.font_path : row == RowBold ? s.font_bold_path : s.font_italic_path;
     if(p.empty()) return 0;
-    const std::vector<FontInfo> &fonts = g_fonts.fonts();
+    const std::vector<const FontInfo *> fonts = visible_fonts();
     for(size_t i = 0; i < fonts.size(); ++i)
-        if(fonts[i].path == p) return (int)i + 1;
+        if(fonts[i]->path == p) return (int)i + 1;
     return 0;  // 设了个不在字体表里的路径(手改的配置):照 0 处理,但标签照实显示
 }
 
 std::string SettingsUi::font_label(int row) const {
     const int idx = font_choice_index(row);
-    if(idx > 0) return g_fonts.fonts()[idx - 1].name;
+    if(idx > 0) return visible_fonts()[idx - 1]->name;
 
     // 显示「默认/合成」之前先看一眼是不是真没设 —— 配置里写了个扫描目录之外的路径时
     // 界面说「默认」而实际用的不是,那对不上。
@@ -68,7 +78,7 @@ void SettingsUi::set_font_choice(int row, int idx, SettingChange &changed) {
     std::string *slot = row == RowFont     ? &s.font_path
                         : row == RowBold   ? &s.font_bold_path
                                            : &s.font_italic_path;
-    const std::string want = idx == 0 ? std::string() : g_fonts.fonts()[idx - 1].path;
+    const std::string want = idx == 0 ? std::string() : visible_fonts()[idx - 1]->path;
     if(want == *slot) return;
     *slot = want;
     _dirty = true;

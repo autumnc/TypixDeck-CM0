@@ -38,9 +38,10 @@ static int g_fail = 0;
         }                                                                         \
     } while(0)
 
-// 解码一段 C 字符串载荷。
-static bool dec(const char *payload, SixelBitmap &out, size_t max_pixels = 1u << 20) {
-    return sixel_decode(payload, std::strlen(payload), max_pixels, out);
+// 解码一段 C 字符串载荷。fg 是当前 SGR 前景色(0 表示没给)。
+static bool dec(const char *payload, SixelBitmap &out, size_t max_pixels = 1u << 20,
+                uint32_t fg = 0) {
+    return sixel_decode(payload, std::strlen(payload), max_pixels, fg, out);
 }
 
 static uint32_t at(const SixelBitmap &b, int x, int y) {
@@ -120,6 +121,29 @@ static void test_no_pixels_is_failure() {
     CHECK(!dec("\"1;1;0;0", b));  // 什么都没画
 }
 
+static void test_vt340_default_palette() {
+    // 没定义过的 1 号色用 VT340 默认表(0,0,205)
+    SixelBitmap b;
+    CHECK(dec("#1~~", b));
+    CHECK_INT(at(b, 0, 0), 0xFF0000CDu);
+}
+
+static void test_xterm_high_palette() {
+    // 16..255 用 xterm 调色板(16 号是最深的黑)
+    SixelBitmap b;
+    CHECK(dec("#16~~", b));
+    CHECK_INT(at(b, 0, 0), 0xFF000000u);
+}
+
+static void test_color_zero_uses_foreground() {
+    // 0 号色 = 当前前景色;没给前景就是 VT340 黑
+    SixelBitmap b;
+    CHECK(dec("#0~~", b, 1u << 20, 0x112233u));
+    CHECK_INT(at(b, 0, 0), 0xFF112233u);
+    CHECK(dec("#0~~", b));
+    CHECK_INT(at(b, 0, 0), 0xFF000000u);
+}
+
 int main() {
     test_empty();
     test_raster_sets_size_and_transparency();
@@ -130,6 +154,9 @@ int main() {
     test_zero_mask_advances();
     test_max_pixels_rejected();
     test_no_pixels_is_failure();
+    test_vt340_default_palette();
+    test_xterm_high_palette();
+    test_color_zero_uses_foreground();
 
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

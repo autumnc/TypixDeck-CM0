@@ -6,26 +6,38 @@ namespace term {
 
 namespace {
 
-// DEC 六色默认调色板(寄存器 0..15),0-255。数值来自六色规范里那张 0-100 的表
-// (20/80/13/53/26/106 等)按 *255/100 换算、超过 100 的夹到 255。16..255 默认黑。
-// 多数真实流(img2sixel 之类)都会自己 #n;2;... 定义,这里的默认表只在「用了没定义
-// 的色号」时才露脸。
+// VT340 默认 16 色(RGB 0-255)。和 fbterm 用同一张表:多数真实流(img2sixel 之类)
+// 都会自己 #n;2;... 定义,这张默认表只在「用了没定义的色号」时才露脸。
 const uint8_t kDefaultPalette[16][3] = {
-    {0, 0, 0},       {51, 51, 204},   {204, 33, 33},   {51, 204, 51},
-    {204, 204, 51},  {51, 204, 204},  {204, 51, 204},  {204, 204, 204},
-    {135, 135, 135}, {66, 66, 255},   {255, 66, 66},   {66, 255, 66},
-    {255, 255, 66},  {255, 66, 255},  {66, 255, 255},  {255, 255, 255},
+    {0, 0, 0},       {0, 0, 205},     {0, 205, 0},     {0, 205, 205},
+    {205, 0, 0},     {205, 0, 205},   {205, 205, 0},   {205, 205, 205},
+    {0, 0, 238},     {0, 0, 255},     {0, 238, 0},     {0, 255, 0},
+    {238, 0, 0},     {238, 0, 255},   {238, 238, 0},   {238, 238, 255},
 };
 
-void init_palette(uint32_t *pal) {
+// 16..255 和 xterm 的 256 色调色板一致(6x6x6 色立方 + 24 级灰阶),这样 sixel 流
+// 里直接引用 xterm 色号时颜色是对得上的。
+uint32_t xterm_color(int idx) {
+    static const uint32_t ramp[6] = {0, 0x5f, 0x87, 0xaf, 0xd7, 0xff};
+    if(idx < 232) {
+        const int i = idx - 16;
+        return (ramp[i / 36] << 16) | (ramp[(i / 6) % 6] << 8) | ramp[i % 6];
+    }
+    const uint32_t g = 8u + (uint32_t)(idx - 232) * 10u;
+    return (g << 16) | (g << 8) | g;
+}
+
+void init_palette(uint32_t *pal, uint32_t fg_rgb) {
     for(int i = 0; i < 256; ++i) {
         if(i < 16) {
             pal[i] = ((uint32_t)kDefaultPalette[i][0] << 16) |
                      ((uint32_t)kDefaultPalette[i][1] << 8) | (uint32_t)kDefaultPalette[i][2];
         } else {
-            pal[i] = 0;
+            pal[i] = xterm_color(i);
         }
     }
+    // 0 号色是「当前前景色」(VT340 的惯例)。调用方给的是真彩前景才用,否则保持黑色。
+    if(fg_rgb) pal[0] = fg_rgb & 0x00ffffffu;
 }
 
 uint8_t clamp8(int v) { return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v)); }
@@ -69,11 +81,12 @@ uint32_t hls300(int h, int l, int s) {
 
 }  // namespace
 
-bool sixel_decode(const char *data, size_t len, size_t max_pixels, SixelBitmap &out) {
+bool sixel_decode(const char *data, size_t len, size_t max_pixels, uint32_t fg_rgb,
+                  SixelBitmap &out) {
     if(!data || len == 0 || max_pixels == 0) return false;
 
     uint32_t pal[256];
-    init_palette(pal);
+    init_palette(pal, fg_rgb);
 
     int cur = 0;                              // 当前色号
     int x = 0, band = 0;                      // 光标:像素列、6 行带
@@ -103,11 +116,13 @@ bool sixel_decode(const char *data, size_t len, size_t max_pixels, SixelBitmap &
         }
         ++x;
     };
-    // 读一串数字(无数字返回 0),不越过非数字。
+    // 读一串数字(无数字返回 0),不越过非数字。sixel 的参数最大只到 65535,
+    // 多出来的位数直接夹掉,免得 `!999999999-` 这种串把循环拖死。
     auto read_int = [&](size_t &pos) {
         int v = 0;
         while(pos < len && data[pos] >= '0' && data[pos] <= '9') {
-            if(v < 1000000) v = v * 10 + (data[pos] - '0');
+            v = v * 10 + (data[pos] - '0');
+            if(v > 65535) v = 65535;
             ++pos;
         }
         return v;
@@ -163,6 +178,7 @@ bool sixel_decode(const char *data, size_t len, size_t max_pixels, SixelBitmap &
             ++i;
             int n = read_int(i);
             if(n < 1) n = 1;
+            if(n > 65535) n = 65535;  // 同 fbterm:重复次数封顶,别让畸形的流把这里卡死
             if(i < len) {
                 const uint8_t d = (uint8_t)data[i];
                 if(d >= 0x3f && d <= 0x7e) {

@@ -180,6 +180,23 @@ void Vt::scroll_up(int n) {
 
     // 只有整屏滚动才进回看;滚动区域里的滚动和备用屏期间都不算历史。
     const bool to_scrollback = (!_alt_active && top == 0 && bot == _rows - 1);
+    // 备用屏是原地滚动:图跟着文字走,滚出屏幕的直接丢(图不裁剪)。
+    if(_alt_active) {
+        for(auto it = _images.begin(); it != _images.end();) {
+            if(!it->alt) { ++it; continue; }
+            const int span = it->h > 0 ? (it->h + _cell_h - 1) / _cell_h : 0;
+            const int y0 = it->abs_line, y1 = y0 + span - 1;
+            if(y1 < top || y0 > bot) { ++it; continue; }
+            if(y1 > bot - n || y0 < top) {
+                mark_dirty_range(y0, y1);
+                it = _images.erase(it);
+                continue;
+            }
+            mark_dirty_range(y0 - n, y1 - n);
+            it->abs_line -= n;
+            ++it;
+        }
+    }
     for(int i = 0; i < n && to_scrollback; ++i) {
         _scrollback.emplace_back(_grid.begin(), _grid.begin() + _cols);
         ++_abs_top;  // 顶行让给了回看,sixel 锚点的绝对行号跟着抬
@@ -209,6 +226,23 @@ void Vt::scroll_down(int n) {
     const int h = bot - top + 1;
     if(h <= 0) return;
     if(n > h) n = h;
+
+    if(_alt_active) {
+        for(auto it = _images.begin(); it != _images.end();) {
+            if(!it->alt) { ++it; continue; }
+            const int span = it->h > 0 ? (it->h + _cell_h - 1) / _cell_h : 0;
+            const int y0 = it->abs_line, y1 = y0 + span - 1;
+            if(y1 < top || y0 > bot) { ++it; continue; }
+            if(y0 < top + n || y1 + n > bot) {
+                mark_dirty_range(y0, y1);
+                it = _images.erase(it);
+                continue;
+            }
+            mark_dirty_range(y0 + n, y1 + n);
+            it->abs_line += n;
+            ++it;
+        }
+    }
 
     for(int y = bot; y >= top + n; --y) {
         std::copy(_grid.begin() + (size_t)(y - n) * _cols,
@@ -344,6 +378,10 @@ void Vt::alt_enter(bool save_cur, bool clear) {
 
 void Vt::alt_exit(bool restore_cur) {
     if(!_alt_active) return;
+    // 备用屏上的图随备用屏一起丢掉;主屏的图像原样保留。
+    _images.erase(std::remove_if(_images.begin(), _images.end(),
+                                 [](const SixelImage &im) { return im.alt; }),
+                  _images.end());
     std::swap(_grid, _alt_grid);
     _alt_active = false;
     _scroll_top = 0;
@@ -446,25 +484,94 @@ int Vt::abs_line_of_screen_row(int y) const {
 
 void Vt::clear_images() { _images.clear(); }
 
-// 收尾一条 DCS:是 sixel 就解码、以当前光标为锚入库。备用屏期间的 sixel 直接丢 ——
-// 锚点的绝对行号是主屏的,备用屏上算出来没意义。
+void Vt::erase_images_in(int r0, int c0, int r1, int c1) {
+    if(_images.empty() || r0 > r1 || c0 > c1) return;
+    const int cw = _cell_w > 0 ? _cell_w : 1;
+    const int ch = _cell_h > 0 ? _cell_h : 1;
+    const int top_abs = abs_line_of_screen_row(0);
+    for(auto it = _images.begin(); it != _images.end();) {
+        // 擦主屏不会动备用屏上的图(反之亦然),两张屏的格子本来就是分开的。
+        if(it->alt != _alt_active) {
+            ++it;
+            continue;
+        }
+        const int xc0 = it->cell_x;
+        const int xc1 = xc0 + (it->w + cw - 1) / cw - 1;
+        const int yc0 = it->alt ? it->abs_line : it->abs_line - top_abs;
+        const int yc1 = yc0 + (it->h + ch - 1) / ch - 1;
+        const int ic0 = std::max(c0, xc0), ic1 = std::min(c1, xc1);
+        const int ir0 = std::max(r0, yc0), ir1 = std::min(r1, yc1);
+        if(ic0 > ic1 || ir0 > ir1) {
+            ++it;
+            continue;
+        }
+
+        // 整张图都被盖住就直接丢;只盖住一部分时,把被盖格子的像素涂透明 ——
+        // 相当于 fbterm 只释放那一格的 pixmap,图的其他部分还留着。之前是「碰到
+        // 一点就整张丢」,所以图下面那行提示符一写,整张图就变黑了。
+        if(ic0 <= xc0 && ic1 >= xc1 && ir0 <= yc0 && ir1 >= yc1) {
+            mark_dirty_range(yc0, yc1);
+            it = _images.erase(it);
+            continue;
+        }
+        const int px0 = (ic0 - xc0) * cw;
+        const int px1 = std::min(it->w, (ic1 - xc0 + 1) * cw);
+        const int py0 = (ir0 - yc0) * ch;
+        const int py1 = std::min(it->h, (ir1 - yc0 + 1) * ch);
+        for(int py = py0; py < py1; ++py) {
+            uint32_t *row = &it->argb[(size_t)py * it->w];
+            for(int px = px0; px < px1; ++px) row[px] = 0;
+        }
+        mark_dirty_range(ir0, ir1);
+        ++it;
+    }
+}
+
+// 收尾一条 DCS:是 sixel 就解码、以当前光标为锚入库。全屏 TUI(yazi 等)跑在
+// 备用屏上,图也得画 —— 备用屏没有回看,锚点直接用屏幕行号。
 void Vt::finish_dcs() {
     const bool was_sixel = _dcs_is_sixel;
     _dcs_is_sixel = false;
-    if(!was_sixel || _dcs_buf.empty() || _alt_active) {
+    if(!was_sixel || _dcs_buf.empty()) {
         _dcs_buf.clear();
         return;
     }
 
     SixelBitmap bmp;
-    if(sixel_decode(_dcs_buf.data(), _dcs_buf.size(), kSixelMaxPixels, bmp)) {
+    // 0 号色 = 当前 SGR 前景色。和 fbterm 一样只在真彩前景时生效:调色板色(含默认
+    // 的 7 号)传 0,sixel 那边就保持 VT340 的黑色。
+    const uint32_t fg = is_palette(_attrs.fg) ? 0u : true_color(_attrs.fg);
+    if(sixel_decode(_dcs_buf.data(), _dcs_buf.size(), kSixelMaxPixels, fg, bmp)) {
+        const int lines = bmp.h > 0 ? (bmp.h + _cell_h - 1) / _cell_h : 0;
+
+        // 和 fbterm 一样先为整张图腾出空间再落图:不足就在滚动区里上滚,
+        // 光标跟着抬。这样图不会被屏底截掉,也不会画完再把整屏滚走一行
+        // (全屏 TUI 的布局会因此错位)。
+        const int room = (_scroll_bottom + 1) - _cy;
+        if(lines > room) {
+            int need = lines - room;
+            const int region = _scroll_bottom - _scroll_top + 1;
+            if(need > region) need = region;
+            scroll_up(need);
+            if(_cy >= _scroll_top + need) _cy -= need;
+            else _cy = _scroll_top;
+        }
+
         SixelImage img;
         img.cell_x = _cx;
-        img.abs_line = abs_line_of_screen_row(_cy);
+        img.abs_line = _alt_active ? _cy : abs_line_of_screen_row(_cy);
+        img.alt = _alt_active;
         img.w = bmp.w;
         img.h = bmp.h;
         img.argb = std::move(bmp.argb);
         push_image(std::move(img));
+
+        // 光标落到图下面一行;夹在屏内,和 fbterm 的 move_cursor(0, new_y) 一致。
+        int ny = _cy + lines;
+        if(ny > _rows - 1) ny = _rows - 1;
+        _cx = 0;
+        _cy = ny;
+        _wrap_pending = false;
     }
     _dcs_buf.clear();
 }
@@ -472,7 +579,8 @@ void Vt::finish_dcs() {
 void Vt::push_image(SixelImage &&img) {
     // 图像压住的行(按 cell_h 折算占几行)标脏,让它这一轮就画出来。
     const int span = (img.h + _cell_h - 1) / _cell_h;
-    const int first = img.abs_line - abs_line_of_screen_row(0);
+    const bool alt = img.alt;
+    const int first = alt ? img.abs_line : img.abs_line - abs_line_of_screen_row(0);
     _images.push_back(std::move(img));
     if(first + span > 0 && first < _rows)
         mark_dirty_range(first, first + span - 1);
@@ -484,6 +592,10 @@ void Vt::push_image(SixelImage &&img) {
 void Vt::trim_images() {
     const long oldest = _abs_top - (long)_scrollback.size();
     for(auto it = _images.begin(); it != _images.end();) {
+        if(it->alt) {
+            ++it;
+            continue;
+        }
         const int span = it->h > 0 ? (it->h + _cell_h - 1) / _cell_h : 0;
         if((long)it->abs_line + span <= oldest) it = _images.erase(it);
         else ++it;
@@ -528,6 +640,10 @@ void Vt::put_uint(uint32_t cp, int width) {
     fix_wide(_cy, _cx);
     fix_wide(_cy, _cx + 1);
 
+    // 文字写进图像占的格子时,图就没法再完整盖着了 —— 和 fbterm 一样把图丢掉
+    // (yazi 这类 TUI 就是往预览区写空格来擦图)。
+    erase_images_in(_cy, _cx, _cy, _cx + width - 1);
+
     row[_cx].ch = cp;
     row[_cx].fg = _attrs.fg;
     row[_cx].bg = _attrs.bg;
@@ -553,6 +669,9 @@ void Vt::put_char(uint32_t cp) {
         if(g == '0') cp = dec_graphics(cp);
     }
     int w = ::wcwidth((wchar_t)cp);
+    // Nerd 图标只占一格:字体给它的 advance 可能是一格,但墨迹往往比一格宽,
+    // 那部分交给渲染层借邻格,不能让它变成双宽字把后面的格子顶走。
+    if(is_private_use(cp)) w = 1;
     if(w == 0) return;  // 组合字符:不占格,先丢掉(不做字形合成)
     if(w < 0) w = 1;
     if(w > 2) w = 1;
@@ -570,17 +689,37 @@ void Vt::erase_display(int mode) {
         return;
     }
     switch(mode) {
-    case 0: clear_region(_cy, _cx, _rows - 1, _cols - 1); break;
-    case 1: clear_region(0, 0, _cy, _cx); break;
-    default: clear_region(0, 0, _rows - 1, _cols - 1); break;
+    case 0:
+        erase_images_in(_cy, _cx, _cy, _cols - 1);
+        erase_images_in(_cy + 1, 0, _rows - 1, _cols - 1);
+        clear_region(_cy, _cx, _rows - 1, _cols - 1);
+        break;
+    case 1:
+        erase_images_in(0, 0, _cy - 1, _cols - 1);
+        erase_images_in(_cy, 0, _cy, _cx);
+        clear_region(0, 0, _cy, _cx);
+        break;
+    default:
+        erase_images_in(0, 0, _rows - 1, _cols - 1);
+        clear_region(0, 0, _rows - 1, _cols - 1);
+        break;
     }
 }
 
 void Vt::erase_line(int mode) {
     switch(mode) {
-    case 0: clear_region(_cy, _cx, _cy, _cols - 1); break;
-    case 1: clear_region(_cy, 0, _cy, _cx); break;
-    default: clear_region(_cy, 0, _cy, _cols - 1); break;
+    case 0:
+        erase_images_in(_cy, _cx, _cy, _cols - 1);
+        clear_region(_cy, _cx, _cy, _cols - 1);
+        break;
+    case 1:
+        erase_images_in(_cy, 0, _cy, _cx);
+        clear_region(_cy, 0, _cy, _cx);
+        break;
+    default:
+        erase_images_in(_cy, 0, _cy, _cols - 1);
+        clear_region(_cy, 0, _cy, _cols - 1);
+        break;
     }
 }
 
@@ -588,6 +727,7 @@ void Vt::erase_chars(int n) {
     if(_cx >= _cols) return;
     if(n < 1) n = 1;
     if(n > _cols - _cx) n = _cols - _cx;
+    erase_images_in(_cy, _cx, _cy, _cx + n - 1);
     Cell *row = &_grid[(size_t)_cy * _cols];
     for(int x = _cx; x < _cx + n; ++x) row[x] = erase_cell();
     mark_dirty(_cy);
@@ -727,6 +867,7 @@ void Vt::handle_byte(uint8_t b) {
         if(b == 0x7f) return;  // DEL:xterm 也是吞掉
         if(b == 0x9b) { reset_parser(); _state = State::CsiEntry; return; }
         if(b == 0x9d) { _state = State::OscString; return; }
+        if(b == 0x9f) { _state = State::ApcString; return; }
         if(b == 0x90) {
             reset_parser();
             _dcs_is_sixel = false;
@@ -821,6 +962,17 @@ void Vt::handle_byte(uint8_t b) {
 
     case State::OscEsc:
         _state = (b == '\\') ? State::Ground : State::OscString;
+        return;
+
+    case State::ApcString:
+        // APC 载荷是应用私有的(Kitty 图形探测就走这条),终端只要吞到 ST。
+        if(b == 0x1b) _state = State::ApcEsc;
+        else if(b == 0x9c || b == 0x07) _state = State::Ground;
+        return;
+
+    case State::ApcEsc:
+        if(b == '\\') _state = State::Ground;
+        else if(b != 0x1b) _state = State::ApcString;
         return;
 
     case State::DcsEntry:
@@ -944,6 +1096,9 @@ void Vt::handle_esc(uint8_t b) {
         return;
     case ']':
         _state = State::OscString;
+        return;
+    case '_':
+        _state = State::ApcString;  // 应用私有串(Kitty 图形探测等),整段吞掉
         return;
     case 'P':
         reset_parser();
@@ -1087,7 +1242,9 @@ void Vt::handle_csi(uint8_t final) {
         if(priv) {
             if(_csi_prefix == '>') _reply += "\033[>0;0;0c";
         } else {
-            _reply += "\033[?62;c";
+            // DA1:62 = VT220 级,4 = 支持 sixel。yazi / chafa 这类客户端靠这个
+            // 属性判断能不能直接发图。
+            _reply += "\033[?62;4c";
         }
         break;
 
@@ -1166,9 +1323,26 @@ void Vt::handle_csi(uint8_t final) {
         // 形状是用户在设置界面里选的,不该被 vim/tmux 随手指使唤。
         break;
 
-    case 't':
-        // 窗口操作(改标题、报尺寸)。没有窗口,忽略。
+    case 't': {
+        // XTWINOPS:14 t 报文本区像素尺寸,16 t 报单格像素尺寸。yazi 这类带图预览的
+        // 客户端用后者算缩放,不回它就会当成不支持图。别的窗口操作没有窗口,忽略。
+        if(priv || !_intermediates.empty()) break;
+        const int p = arg(0, 0);
+        if(p == 14) {
+            _reply += "\033[4;";
+            _reply += std::to_string(_rows * _cell_h);
+            _reply += ";";
+            _reply += std::to_string(_cols * _cell_w);
+            _reply += "t";
+        } else if(p == 16) {
+            _reply += "\033[6;";
+            _reply += std::to_string(_cell_h);
+            _reply += ";";
+            _reply += std::to_string(_cell_w);
+            _reply += "t";
+        }
         break;
+    }
 
     default:
         break;

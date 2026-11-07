@@ -10,7 +10,49 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include <string>
+#include <vector>
+
+extern char **environ;
+
 namespace term {
+
+namespace {
+
+// 子进程里只能跑 async-signal-safe 的调用。这里把要传给 execve 的环境在父进程里
+// 备好:多线程进程 fork 之后,子进程里连 setenv/malloc 都不能碰(会去抢别的线程可能
+// 持着的锁)。
+std::vector<std::string> build_env(const std::string &home, const std::string &term_env,
+                                   const std::string &locale) {
+    std::vector<std::string> env;
+    for(char **e = environ; e && *e; ++e) {
+        const char *kv = *e;
+        if(strncmp(kv, "TERM=", 5) == 0 || strncmp(kv, "COLORTERM=", 10) == 0 ||
+           strncmp(kv, "HOME=", 5) == 0 || strncmp(kv, "LANG=", 5) == 0 ||
+           strncmp(kv, "LC_ALL=", 7) == 0)
+            continue;
+        env.emplace_back(kv);
+    }
+    env.push_back("TERM=" + term_env);
+    env.push_back("COLORTERM=truecolor");  // 真彩应用靠这个判断能不能用 38;2;r;g;b
+    if(!home.empty()) env.push_back("HOME=" + home);
+    env.push_back("LANG=" + locale);
+    env.push_back("LC_ALL=" + locale);
+    return env;
+}
+
+void reset_child_signals() {
+    sigset_t empty;
+    sigemptyset(&empty);
+    sigprocmask(SIG_SETMASK, &empty, nullptr);
+
+    struct sigaction sa {};
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    for(int sig : {SIGPIPE, SIGCHLD, SIGINT, SIGTERM, SIGHUP, SIGQUIT}) sigaction(sig, &sa, nullptr);
+}
+
+}  // namespace
 
 Pty::~Pty() {
     close();
@@ -56,6 +98,15 @@ bool Pty::spawn(const std::string &shell, int cols, int rows, const std::string 
         return false;
     }
 
+    // argv/envp 必须在 fork 之前建好:fork 之后子进程里不能再分配,也不能 setenv。
+    const std::vector<std::string> env = build_env(home, term_env, locale);
+    std::vector<char *> envp;
+    envp.reserve(env.size() + 1);
+    for(const auto &s : env) envp.push_back(const_cast<char *>(s.c_str()));
+    envp.push_back(nullptr);
+
+    char *argv[2] = {const_cast<char *>(shell.c_str()), nullptr};
+
     const pid_t pid = fork();
     if(pid < 0) {
         ::close(master);
@@ -66,8 +117,8 @@ bool Pty::spawn(const std::string &shell, int cols, int rows, const std::string 
 
     if(pid == 0) {
         // ---- 子进程 ----
-        // 这一段只用系统调用,不碰分配器。现在其实还没有别的线程(见 pty.h 的说明),
-        // 但保持这个约束,以后有人在 spawn 之前起了线程也不会踩到 malloc 的锁。
+        // 这里只调用 async-signal-safe 的系统调用。lvglterm 是多线程进程,这些线程
+        // 可能在 fork 的瞬间正持着 malloc/stdio 的锁 —— 任何一次分配都会死锁。
         ::close(errpipe[0]);
         setsid();
 
@@ -86,18 +137,16 @@ bool Pty::spawn(const std::string &shell, int cols, int rows, const std::string 
         if(slave > 2) ::close(slave);
         ::close(master);
 
-        setenv("TERM", term_env.c_str(), 1);
-        setenv("HOME", home.c_str(), 1);
-        setenv("LANG", locale.c_str(), 1);
-        setenv("LC_ALL", locale.c_str(), 1);
-        // 真彩应用(以及我们自己)靠这个判断能不能用 38;2;r;g;b
-        setenv("COLORTERM", "truecolor", 1);
+        reset_child_signals();
+
+        // 设备内核是 3.10,没有 close_range;固定上限扫一遍,免得把 master 之类
+        // 从父进程继承来的 fd 漏给 shell。errpipe[1] 留着报 exec 失败。
+        for(int fd = 3; fd < 1024; ++fd)
+            if(fd != errpipe[1]) ::close(fd);
+
         if(!home.empty()) chdir(home.c_str());
 
-        char *argv[2];
-        argv[0] = const_cast<char *>(shell.c_str());
-        argv[1] = nullptr;
-        execv(shell.c_str(), argv);
+        execve(shell.c_str(), argv, envp.data());
 
         const int e = errno;
         (void)!::write(errpipe[1], &e, sizeof(e));
@@ -109,13 +158,14 @@ bool Pty::spawn(const std::string &shell, int cols, int rows, const std::string 
     _pid = pid;
     _master = master;
     _child_exited = false;
+    _exec_failed = false;
     _pending.clear();
 
     int child_errno = 0;
     const ssize_t got = ::read(errpipe[0], &child_errno, sizeof(child_errno));
     ::close(errpipe[0]);
     if(got == (ssize_t)sizeof(child_errno)) {
-        // execv 没成功。把子进程收掉,免得留个僵尸。
+        // execve 没成功。把子进程收掉,免得留个僵尸。
         int st = 0;
         (void)waitpid(_pid, &st, 0);
         _pid = -1;
@@ -162,10 +212,12 @@ bool Pty::read(std::string &out) {
     if(_master < 0) return false;
 
     char buf[8192];
-    for(;;) {
+    size_t total = 0;
+    while(total < kMaxReadPerCall) {
         const ssize_t n = ::read(_master, buf, sizeof(buf));
         if(n > 0) {
             out.append(buf, (size_t)n);
+            total += (size_t)n;
             continue;
         }
         if(n == 0) {
@@ -183,6 +235,9 @@ bool Pty::read(std::string &out) {
         _child_exited = true;
         return false;
     }
+    // 摸到每帧上限了:对端可能还在刷(比如 yes),剩下的留给下一圈,
+    // 不然 UI 会一直卡在这里读。
+    return true;
 }
 
 void Pty::write(const std::string &data) {

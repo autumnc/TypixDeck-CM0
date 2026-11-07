@@ -67,6 +67,27 @@ int glyph_adv(const lv_font_t *f, uint32_t cp) {
     return (int)lv_font_get_glyph_width(f, cp ? cp : (uint32_t)' ', 0);
 }
 
+// 字形墨迹宽度(像素)和实际命中的字体。整条回退链都没有这个字返回 false
+// (此时 LVGL 会画占位方块,宽度不说明问题)。
+bool resolve_glyph(const lv_font_t *font, uint32_t cp, lv_font_glyph_dsc_t &d) {
+    lv_memzero(&d, sizeof(d));
+    if(!lv_font_get_glyph_dsc(font, &d, cp, 0)) return false;
+    return !d.is_placeholder;
+}
+
+// 回退链里找一份「墨迹装得进一格」的同码位字形 —— 对应 fbterm 的 getNarrowGlyph:
+// 图标右边没地方借的时候换窄字面(设备上是 NF-Mono),别压到邻格的字。
+const lv_font_t *narrow_font_for(const lv_font_t *font, uint32_t cp, int max_w) {
+    for(const lv_font_t *f = font; f; f = f->fallback) {
+        if(!f->get_glyph_dsc) continue;
+        lv_font_glyph_dsc_t d;
+        lv_memzero(&d, sizeof(d));
+        if(!f->get_glyph_dsc(f, &d, cp, 0) || d.is_placeholder) continue;
+        if((int)d.box_w <= max_w) return f;
+    }
+    return nullptr;
+}
+
 // lv_area_intersect 在 lv_area_private.h 里,是个内部头。这里只要个「求交、空了就
 // 返回 false」,自己写六行,不去攀内部头。
 bool clip_area(lv_area_t &a, const lv_area_t &b) {
@@ -272,16 +293,20 @@ void TermUi::draw(lv_layer_t *layer) {
     const lv_area_t clip = layer->_clip_area;
 
     // ---- sixel 图像:先当背景铺上,后面画的底色块/文字叠在它上面 ----
-    // 锚点是绝对行,和文本同一套坐标系,所以滚动/回看时图跟着走。备用屏不画图
-    // (sixel 只支持主屏,见 vt.cpp 的 finish_dcs)。
-    if(!_vt->alt_screen()) {
+    // 主屏的锚点是绝对行,和文本同一套坐标系,滚动/回看时图跟着走;备用屏(yazi 这类
+    // 全屏 TUI)没有回看,锚点直接是屏幕行。
+    {
         const std::vector<SixelImage> &imgs = _vt->images();
         _img_dscs.resize(imgs.size());
         const int top_abs = _vt->abs_line_of_screen_row(0);
+        const bool alt = _vt->alt_screen();
         for(size_t k = 0; k < imgs.size(); ++k) {
             const SixelImage &img = imgs[k];
+            if(img.alt != alt) continue;  // 备用屏上不画主屏的图,反之亦然
             const lv_coord_t ix = (lv_coord_t)(org.x1 + img.cell_x * _cell_w);
-            const lv_coord_t iy = (lv_coord_t)(org.y1 + (img.abs_line - top_abs) * _cell_h);
+            const lv_coord_t iy = (lv_coord_t)(org.y1 + (img.alt ? img.abs_line
+                                                                 : img.abs_line - top_abs) *
+                                                            _cell_h);
             lv_area_t full{ix, iy, (lv_coord_t)(ix + img.w - 1), (lv_coord_t)(iy + img.h - 1)};
             lv_area_t vis = full;
             if(!clip_area(vis, clip)) continue;  // 整张都不在可见区
@@ -379,13 +404,42 @@ void TermUi::draw_row(lv_layer_t *layer, const lv_area_t &org, int y, const lv_a
             const uint32_t cp = g.ch ? g.ch : (uint32_t)' ';
             if(cp == ' ') continue;  // 空格只要底色,没有字形
             const bool wide = (i + 1 < e) && (row[i + 1].attr & kAttrWideTail);
-            const int box = (wide ? 2 : 1) * _cell_w;
+
+            const lv_font_t *gfont = seg_font;
+            int box = (wide ? 2 : 1) * _cell_w;
+            // PUA 图标(Nerd Font):advance 是一格,墨迹却往往比一格宽(比如终端图标
+            // 在 30 号字下墨迹 26px、格子才 15px)。右边空着就借那格把它整个画出来;
+            // 右边有字就换回退链里的窄字面;实在没有才裁。这是 fbterm 的 overflow +
+            // narrow-fallback 策略。
+            bool natural = false;
+            if(!wide && is_private_use(cp)) {
+                lv_font_glyph_dsc_t gd;
+                if(resolve_glyph(seg_font, cp, gd) && (int)gd.box_w > _cell_w) {
+                    const bool next_free =
+                        i + 1 < _cols && !(row[i + 1].attr & kAttrWideTail) &&
+                        (row[i + 1].ch == 0 || row[i + 1].ch == ' ');
+                    if(!next_free) {
+                        if(const lv_font_t *nf = narrow_font_for(seg_font, cp, _cell_w)) {
+                            gfont = nf;
+                            resolve_glyph(nf, cp, gd);
+                        }
+                    }
+                    if((int)gd.box_w > _cell_w) {
+                        box = (i + 1 < _cols ? 2 : 1) * _cell_w;
+                        natural = true;  // 图标从格原点起画,往右溢出
+                    }
+                }
+            }
+
             const int px = org.x1 + i * _cell_w;
             if(wide) ++i;
             if(px + box - 1 < clip.x1 || px > clip.x2) continue;
             if(py + _cell_h - 1 < clip.y1 || py > clip.y2) continue;
 
-            lv_point_t pt{(lv_coord_t)(px + (box - glyph_adv(seg_font, cp)) / 2), (lv_coord_t)py};
+            dsc.font = gfont;
+            // 会溢出的图标靠左站(和字形本身的左侧留白连着),普通字在格子里居中。
+            const int dx = natural ? 0 : (box - glyph_adv(gfont, cp)) / 2;
+            lv_point_t pt{(lv_coord_t)(px + dx), (lv_coord_t)py};
             // 把这一格的矩形压进裁剪区再建绘制任务,字形就不会溢到邻格上。
             const lv_area_t saved = layer->_clip_area;
             lv_area_t cell{px, py, px + box - 1, py + _cell_h - 1};

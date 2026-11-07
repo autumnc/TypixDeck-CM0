@@ -703,7 +703,8 @@ static void test_da() {
     feed(vt, "\033[c");
     std::string out;
     CHECK(vt.take_reply(out));
-    CHECK_STR(out, "\033[?62;c");
+    // 62 = VT220 级,4 = 支持 sixel(yazi/chafa 靠它判断能不能直接发图)
+    CHECK_STR(out, "\033[?62;4c");
 }
 
 // CPR 在 origin mode 下报的是相对滚动区域的行号
@@ -945,6 +946,7 @@ static void test_osc_and_dcs_ignored() {
 
 static void test_sixel_image_basic() {
     Vt vt(20, 5);
+    vt.set_cell_size(8, 16);  // 6px 高的图占 1 行,不用先腾地方
     // raster 声明 4x6;#0 设成纯红;!4~ 画 4 列满 6 位。
     feed(vt, "\033Pq\"1;1;4;6#0;2;100;0;0!4~\033\\");
     CHECK_INT((long)vt.images().size(), 1);
@@ -981,6 +983,7 @@ static void test_sixel_only_q_is_sixel() {
 
 static void test_sixel_anchor_moves_with_content() {
     Vt vt(20, 5);
+    vt.set_cell_size(8, 16);  // 图占 1 行,落图时不会先滚动
     feed(vt, "\033[3;5H");  // 光标到第 3 行(0 基为 2)、第 5 列(0 基为 4)
     feed(vt, "\033Pq\"1;1;2;6#0;2;100;0;0!2~\033\\");
     CHECK_INT((long)vt.images().size(), 1);
@@ -1004,11 +1007,81 @@ static void test_sixel_ed3_clears_images() {
     CHECK_INT((long)vt.images().size(), 0);
 }
 
-static void test_sixel_alt_screen_dropped() {
+static void test_sixel_alt_screen_kept_until_exit() {
+    // 全屏 TUI(yazi 等)跑在备用屏上,图也得画;回到主屏时随备用屏一起丢。
     Vt vt(20, 5);
-    feed(vt, "\033[?1049h");  // 进备用屏
-    feed(vt, "\033Pq\"1;1;2;6#0;2;100;0;0!2~\033\\");
-    CHECK_INT((long)vt.images().size(), 0);  // 备用屏上的 sixel 直接丢
+    vt.set_cell_size(8, 16);
+    feed(vt, "\033[?1049h");
+    feed(vt, "\033Pq\"1;1;2;2#0;2;100;0;0~~\033\\");
+    CHECK_INT((long)vt.images().size(), 1);
+    CHECK(vt.images()[0].alt);
+    feed(vt, "\033[?1049l");
+    CHECK_INT((long)vt.images().size(), 0);
+}
+
+static void test_sixel_ed_clears_image() {
+    // 清屏(ED 2)必须把图一起清掉,否则 clear 之后图还浮在空屏上。
+    Vt vt(20, 5);
+    vt.set_cell_size(8, 16);
+    feed(vt, "\033Pq\"1;1;2;2#0;2;100;0;0~~\033\\");
+    CHECK_INT((long)vt.images().size(), 1);
+    feed(vt, "\033[2J");
+    CHECK_INT((long)vt.images().size(), 0);
+}
+
+static void test_sixel_text_overwrite_drops_image() {
+    // 文字写进图占的格子时图留不住(全屏 TUI 就靠写空格擦图)。
+    Vt vt(20, 5);
+    vt.set_cell_size(8, 16);
+    feed(vt, "\033Pq\"1;1;2;2#0;2;100;0;0~~\033\\");
+    feed(vt, "\033[1;1Hx");
+    CHECK_INT((long)vt.images().size(), 0);
+}
+
+static void test_sixel_partial_overwrite_punches_pixels() {
+    // 只盖住图的一角:图要留着,被盖住的像素变透明。img2sixel 画完图后 shell 在
+    // 收紧后的光标行打印 prompt,不能因此把整张图抹掉。
+    Vt vt(20, 5);
+    vt.set_cell_size(8, 16);
+    std::string big = "\033Pq\"1;1;20;24#0;2;100;0;0";
+    for(int band = 0; band < 4; ++band) {
+        if(band) big += "-";
+        big += "!20~";
+    }
+    big += "\033\\";
+    vt.feed(big.data(), big.size());
+    CHECK_INT((long)vt.images().size(), 1);
+    CHECK(vt.images()[0].w == 20 && vt.images()[0].h == 24);
+    feed(vt, "\033[1;2Hx");
+    CHECK_INT((long)vt.images().size(), 1);
+    const term::SixelImage &img = vt.images()[0];
+    CHECK(img.argb[0] != 0);              // 没盖住的地方还亮着
+    CHECK(img.argb[5 * 20 + 8] == 0);     // 被盖住的格子已经透明
+}
+
+static void test_csi_16t_reports_cell_size() {
+    // yazi 用 XTWINOPS 16 t 算图缩放,不回它就会当成不支持图。
+    Vt vt(20, 5);
+    vt.set_cell_size(8, 16);
+    feed(vt, "\033[16t");
+    std::string out;
+    CHECK(vt.take_reply(out));
+    CHECK_STR(out, "\033[6;16;8t");
+}
+
+static void test_apc_swallowed() {
+    // Kitty 图形探测是 APC(ESC _ ... ST),不能漏成普通文字。
+    Vt vt(40, 5);
+    feed(vt, "\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\033\\X");
+    CHECK_STR(vt.row_text(0), "X");
+}
+
+static void test_pua_icon_is_single_width() {
+    // Nerd Font 图标(U+F120)永远占一格,墨迹再宽也不能变成双宽字。
+    Vt vt(20, 5);
+    feed(vt, "\xef\x84\xa0X");
+    CHECK_STR(vt.row_text(0), "\xef\x84\xa0X");
+    CHECK_INT(vt.cursor_x(), 2);
 }
 
 static void test_sixel_evicted_when_scrolled_out() {
@@ -1148,7 +1221,13 @@ int main() {
     test_sixel_anchor_moves_with_content();
     test_sixel_hard_reset_clears_images();
     test_sixel_ed3_clears_images();
-    test_sixel_alt_screen_dropped();
+    test_sixel_alt_screen_kept_until_exit();
+    test_sixel_ed_clears_image();
+    test_sixel_text_overwrite_drops_image();
+    test_sixel_partial_overwrite_punches_pixels();
+    test_csi_16t_reports_cell_size();
+    test_apc_swallowed();
+    test_pua_icon_is_single_width();
     test_sixel_evicted_when_scrolled_out();
 
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);

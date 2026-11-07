@@ -6,8 +6,9 @@
 // 组合,而那正是让 pty 成为子进程**控制终端**的必要条件 —— 少了它,Ctrl+C 不会变成
 // SIGINT 送到前台进程组,vim/top 这类程序一个都跑不起来。
 //
-// fork 的代价是「子进程里不能碰分配器」。所以子进程那段只用系统调用(execv 而不是
-// execvp,免得 PATH 搜索去 malloc),而且 spawn() 必须在**任何线程起来之前**调用。
+// fork 的代价是「子进程里不能碰分配器」。所以 argv/envp 在父进程里建好,子进程那段
+// 只用 async-signal-safe 的系统调用(execve 而不是 execvp,免得 PATH 搜索去 malloc)。
+// lvglterm 也是多线程进程(evdev 输入线程 / 输入法 socket),因此这个约束是硬要求。
 
 #include <sys/types.h>
 
@@ -33,7 +34,7 @@ public:
     bool shell_missing() const { return _exec_failed; }
 
     // 把 shell 的输出读干净追加到 out。返回 false 表示对端没了(EOF/EIO)或出错,
-    // 主循环这时该收摊。
+    // 主循环这时该收摊。每次调用最多读 kMaxReadPerCall,防止刷屏输出把 UI 卡住。
     bool read(std::string &out);
 
     // 写。一次写不完的(pty 缓冲满)排进队列,主循环每圈 flush() 一次。
@@ -44,7 +45,8 @@ public:
     void set_winsize(int cols, int rows);
 
 private:
-    static constexpr size_t kMaxPending = 1u << 16;  // 对端不读了也不能无限涨
+    static constexpr size_t kMaxPending = 1u << 16;      // 对端不读了也不能无限涨
+    static constexpr size_t kMaxReadPerCall = 1u << 18;  // 每帧上限 256KB
 
     int _master = -1;
     pid_t _pid = -1;

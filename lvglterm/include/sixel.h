@@ -21,7 +21,10 @@ struct SixelBitmap {
 };
 
 // 解码一段 sixel 载荷。max_pixels 是 w*h 的上限(超了返回 false,不分配大块内存)。
+// fg_rgb 是当前的 SGR 前景色(0xRRGGBB),0 号色按惯例就是它;传 0 表示「没给」,
+// 保持 VT340 的黑色(和 fbterm 的 cur_fcolor_direct 判断一致)。
 // 数据为空、解码不出任何像素、或超过上限时返回 false。
-bool sixel_decode(const char *data, size_t len, size_t max_pixels, SixelBitmap &out);
+bool sixel_decode(const char *data, size_t len, size_t max_pixels, uint32_t fg_rgb,
+                  SixelBitmap &out);
 
 }  // namespace term

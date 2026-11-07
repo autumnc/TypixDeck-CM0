@@ -23,6 +23,13 @@ constexpr bool is_palette(uint32_t c) { return (c & 0xff000000u) == kPaletteBit;
 constexpr uint8_t palette_index(uint32_t c) { return (uint8_t)(c & 0xffu); }
 constexpr uint32_t true_color(uint32_t rgb) { return rgb & 0x00ffffffu; }
 
+// Nerd Font 图标所在的 Unicode 私用区。和 fbterm 一样,这些码位在网格里永远只占
+// 一格(wcwidth 说什么都不算),字形比一格宽的部分由渲染层借右边那格来画。
+constexpr bool is_private_use(uint32_t cp) {
+    return (cp >= 0xe000u && cp <= 0xf8ffu) || (cp >= 0xf0000u && cp <= 0xffffdu) ||
+           (cp >= 0x100000u && cp <= 0x10fffdu);
+}
+
 enum : uint8_t {
     kAttrBold = 1u << 0,
     kAttrDim = 1u << 1,
@@ -52,7 +59,8 @@ struct Attrs {
 // 像素换算交给渲染层(它才知道格宽格高)—— 这样图才能跟着内容滚,列号用绝对行号。
 struct SixelImage {
     int cell_x = 0;              // 起始格列(光标当时的列)
-    int abs_line = 0;            // 起始绝对行(见 abs_line_of_screen_row)
+    int abs_line = 0;            // 主屏:起始绝对行;备用屏:起始屏幕行(备用屏没有回看)
+    bool alt = false;            // 画在备用屏上(全屏 TUI,比如 yazi)
     int w = 0, h = 0;            // 像素宽高
     std::vector<uint32_t> argb;  // 0xAARRGGBB,非预乘,未上色像素 alpha=0
 };
@@ -104,7 +112,8 @@ public:
     // 已解码的图,按到达顺序。渲染层遍历它,按锚点算屏幕像素位置。
     const std::vector<SixelImage> &images() const { return _images; }
     // 屏幕第 y 行对应的**绝对行号**(随滚动/回看变化)。渲染层拿它对齐图像:
-    // 图像屏幕行 = img.abs_line - abs_line_of_screen_row(0)。
+    // 主屏图像屏幕行 = img.abs_line - abs_line_of_screen_row(0);
+    // 备用屏图像没有回看,屏幕行就是 img.abs_line。
     int abs_line_of_screen_row(int y) const;
     // 渲染层在 create()/set_fonts() 里告诉我们格子像素尺寸 —— 淘汰旧图时要用
     // (图像高度按 cell_h 折算成占几行)。
@@ -131,6 +140,8 @@ private:
         DcsData,    // sixel 载荷('q' 之后到 ST)
         DcsIgnore,  // 不是 sixel 的 DCS,丢掉
         DcsEsc,
+        ApcString,  // ESC _/0x9f(应用私有,比如 Kitty 图形探测),收到 ST 为止
+        ApcEsc,
         Charset,
     };
 
@@ -152,6 +163,9 @@ private:
     void finish_dcs();                     // ST:收尾(是 sixel 就解码入库)
     void push_image(SixelImage &&img);     // 入库 + 超上限淘汰 + 标脏
     void trim_images();                    // 丢掉锚点已跌出保留范围的老图
+    // 擦掉一片单元格时,把和这片区域相交的 sixel 图一起丢掉(和 fbterm 把图裁进
+    // 格子、擦格即删图的行为一致),否则 clear 之后图还浮在空屏上。
+    void erase_images_in(int r0, int c0, int r1, int c1);
 
     // ---- 网格 ----
     Row make_row() const;
