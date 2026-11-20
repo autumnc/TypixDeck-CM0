@@ -40,4 +40,12 @@ enum AppKey {
     KEY_MOD_TAP_RALT = 0xB3,
     KEY_MOD_TAP_RGUI = 0xB4,
     KEY_MOD_TAP_RCTRL = 0xB5,
+    // 从 pjournal-lvgl 移植的功能键。源项目用 0xA6-0xAD,这里已被电源/音量/返回启动器
+    // 占用,改用 0xAD-0xAF、0xB6+ 这些空闲段。本机没有 Win 键,KEY_WIN_V 由 Alt+V 触发。
+    KEY_WIN_V = 0xAD,      // Alt+V:打开剪贴板历史
+    KEY_CTRL_J = 0xAE,     // Ctrl+J:AI 聊天新建会话
+    KEY_CTRL_H = 0xAF,     // Ctrl+H:显示/隐藏 AI 会话列表
+    KEY_ALT_W = 0xB6,      // Alt+W:模板日记里获取天气
+    KEY_MD_TOGGLE = 0xB7,  // Ctrl+M:开关 Markdown 实时渲染
+    KEY_TOC = 0xB8,        // Alt+O:大纲目录(TOC)
 };

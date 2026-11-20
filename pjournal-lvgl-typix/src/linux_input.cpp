@@ -59,6 +59,14 @@ static constexpr int APP_KEY_BACK_TO_LAUNCHER = 0xA9;
 static constexpr int APP_KEY_VOLUME_UP = 0xAA;
 static constexpr int APP_KEY_VOLUME_DOWN = 0xAB;
 static constexpr int APP_KEY_REFRESH = 0xAC;
+// 从 pjournal-lvgl 移植(与 include/key_codes.h 的 KEY_WIN_V 一致)。本机没有 Win 键,
+// 用 Alt+V 代替。
+static constexpr int APP_KEY_WIN_V = 0xAD;
+static constexpr int APP_KEY_CTRL_J = 0xAE;  // Ctrl+J:AI 聊天新建会话
+static constexpr int APP_KEY_CTRL_H = 0xAF;  // Ctrl+H:显示/隐藏 AI 会话列表
+static constexpr int APP_KEY_ALT_W = 0xB6;   // Alt+W:模板日记取天气
+static constexpr int APP_KEY_MD_TOGGLE = 0xB7;  // Ctrl+M:开关 Markdown 实时渲染
+static constexpr int APP_KEY_TOC = 0xB8;        // Alt+O:大纲目录(TOC)
 // 修饰键单击(与 include/key_codes.h 的 KEY_MOD_TAP_* 一致):输入法拿它当字母选字键
 static constexpr int APP_KEY_MOD_TAP_LCTRL = 0xB0;
 static constexpr int APP_KEY_MOD_TAP_LGUI = 0xB1;
@@ -114,6 +122,8 @@ struct InputState {
 // 重复的那一个字节丢掉。两个线程共享这几个标志,必须用原子量。
 static std::atomic<bool> g_shift_held{false};
 static std::atomic<bool> g_ctrl_held{false};
+static std::atomic<bool> g_alt_held{false};   // Alt/Win 组合键在 tty 那头变成 ESC 前缀,靠这里补
+static std::atomic<bool> g_gui_held{false};
 static std::atomic<bool> g_modifier_tap_live{false};
 
 // 长按转符号要在两个线程之间对表。控制台线程(console_input_thread)只拿得到键表
@@ -175,6 +185,14 @@ static bool console_byte_swallowed(uint8_t ch) {
     // put_queue(13)。所以「按着 Ctrl 时来的这个换行」只能在字节这一侧吞掉,含 Ctrl 的
     // 那个组合由 console_modifier_thread 从 evdev 补发 APP_KEY_CTRL_ENTER。
     if(g_ctrl_held.load() && ch == '\r') return true;
+    // Ctrl+H/Ctrl+J 的 tty 字节是 0x08/0x0A,会撞退格/回车;真正的组合键由
+    // console_modifier_thread 补发专用码(见下),这里的重复字节丢掉。
+    if(g_ctrl_held.load() && (ch == 0x08 || ch == 0x0A)) return true;
+    // Alt+W/Alt+V/Alt+O:tty 可能只翻译出裸 'w'/'v'/'o',真正的事件由 console_modifier_thread
+    // 从 evdev 补发(见下),这里的重复字符丢掉。
+    if((g_alt_held.load() || g_gui_held.load()) &&
+       (ch == 'v' || ch == 'V' || ch == 'w' || ch == 'W' || ch == 'o' || ch == 'O'))
+        return true;
     if(!g_modifier_tap_live.load() || !g_shift_held.load()) return false;
     if(ch == ' ') return true;
     return g_ctrl_held.load() && (ch == 0x06 || ch == 0x1A || ch == 0x1F);
@@ -234,12 +252,19 @@ static int map_key(int code, const InputState &st) {
     if(code == KEY_VOLUMEUP) return APP_KEY_BACK_TO_LAUNCHER;
     if(code == KEY_BRIGHTNESSUP) return APP_KEY_BACKLIGHT_UP;
     if(code == KEY_BRIGHTNESSDOWN) return APP_KEY_BACKLIGHT_DOWN;
+    // 本机没有 Win 键:Alt+V 打开剪贴板历史(对应 key_codes.h 的 KEY_WIN_V)。
+    if(st.alt && code == KEY_V) return APP_KEY_WIN_V;
+    if(st.alt && code == KEY_W) return APP_KEY_ALT_W;  // Alt+W:模板日记取天气
+    if(st.alt && code == KEY_O) return APP_KEY_TOC;    // Alt+O:大纲目录
     if(st.ctrl) {
         if(code == KEY_HOME) return APP_KEY_PAGE_UP;
         if(code == KEY_END) return APP_KEY_PAGE_DOWN;
         if(code == KEY_SPACE) return APP_KEY_IME_TOGGLE;
         if(code == KEY_ENTER) return APP_KEY_CTRL_ENTER;
         if(code == KEY_I) return APP_KEY_CTRL_I;
+        if(code == KEY_J) return APP_KEY_CTRL_J;  // 撞 Enter 的 0x0A,给专用码
+        if(code == KEY_H) return APP_KEY_CTRL_H;  // 撞退格的 0x08,给专用码
+        if(code == KEY_M) return APP_KEY_MD_TOGGLE;  // Ctrl+M:开关 Markdown 渲染
         if(code == KEY_SLASH) return APP_KEY_SEARCH;
         if(code == KEY_MINUS) return APP_KEY_FULLWIDTH_TOGGLE;
         if(code == KEY_F) return st.shift ? APP_KEY_TRAD_TOGGLE : 0x06;
@@ -471,6 +496,13 @@ static void console_input_thread() {
             if((next >= 'A' && next <= 'Z') || next == '~') break;
         }
         int key = parse_csi_key(seq);
+        // Alt+W/Alt+V/Alt+O 在 tty 里是 ESC 'w'/'v'/'o';console_modifier_thread 已经补发了专用码,
+        // 这里别再当成裸 Esc 派发出去。
+        if(seq.size() == 1 &&
+           (seq[0] == 'v' || seq[0] == 'V' || seq[0] == 'w' || seq[0] == 'W' ||
+            seq[0] == 'o' || seq[0] == 'O') &&
+           (g_alt_held.load() || g_gui_held.load()))
+            continue;
         if(key < 0) continue;   // 明确要求吞掉的序列(顶排 ✕ 在 evdev 那一路已经派发过)
         // 按住 Ctrl 时的 Home/End,PageUp/PageDown 由 console_modifier_thread 直接从
         // evdev 补发(控制台键表里根本没绑这个组合),键表照样会吐出 Home/End 的序列,
@@ -661,6 +693,11 @@ static void input_thread(std::string device) {
         if(st.ctrl_tap.code) st.ctrl_tap.used = true;
         if(st.alt_tap.code) st.alt_tap.used = true;
         if(st.gui_tap.code) st.gui_tap.used = true;
+        // 组合键开关类的重复事件(value==2,按住不放)不要连发,否则剪贴板/快捷菜单/
+        // 大纲目录会被反复开/关,Markdown 渲染会被连续翻转。只放行第一次按下。
+        if(ev.value == 2 && st.alt &&
+           (ev.code == KEY_V || ev.code == KEY_W || ev.code == KEY_O)) continue;
+        if(ev.value == 2 && st.ctrl && ev.code == KEY_M) continue;
         if(!st.ctrl && !st.alt && ev.code == KEY_Q && app_ui_is_main_screen()) {
             app_ui_request_quit();
             continue;
@@ -761,18 +798,22 @@ static void console_modifier_thread(std::string device) {
         }
         if(ev.code == KEY_LEFTALT || ev.code == KEY_RIGHTALT) {
             if(down) {
+                g_alt_held = true;
                 alt_tap.code = ev.code;
                 alt_tap.used = g_shift_held.load() || g_ctrl_held.load() || gui_tap.code != 0;
             } else {
+                g_alt_held = false;
                 handle_tap_modifier(alt_tap, ev.code, false);
             }
             continue;
         }
         if(ev.code == KEY_LEFTMETA || ev.code == KEY_RIGHTMETA) {
             if(down) {
+                g_gui_held = true;
                 gui_tap.code = ev.code;
                 gui_tap.used = g_shift_held.load() || g_ctrl_held.load() || alt_tap.code != 0;
             } else {
+                g_gui_held = false;
                 handle_tap_modifier(gui_tap, ev.code, false);
             }
             continue;
@@ -863,6 +904,19 @@ static void console_modifier_thread(std::string device) {
         // g_ctrl_held 时吞掉,不会重复。
         if(g_ctrl_held && (ev.code == KEY_HOME || ev.code == KEY_END))
             dispatch_key(ev.code == KEY_HOME ? APP_KEY_PAGE_UP : APP_KEY_PAGE_DOWN);
+        // Alt/GUI+W / Alt/GUI+V:tty 那头只翻译出裸 'w'/'v'(或吞成 Esc 前缀),
+        // 这里从 evdev 补发专用码。只认按下,按住不放的重复事件不要连发。
+        if(ev.value == 1 && (g_alt_held.load() || g_gui_held.load())) {
+            if(ev.code == KEY_V) { dispatch_key(APP_KEY_WIN_V); continue; }
+            if(ev.code == KEY_W) { dispatch_key(APP_KEY_ALT_W); continue; }
+            if(ev.code == KEY_O) { dispatch_key(APP_KEY_TOC); continue; }
+        }
+        // Ctrl+J/Ctrl+H/Ctrl+M:tty 那头是 0x0A/0x08/0x0D(会撞回车/退格),这里补发专用码。
+        if(ev.value == 1 && g_ctrl_held.load() && !g_shift_held.load()) {
+            if(ev.code == KEY_J) { dispatch_key(APP_KEY_CTRL_J); continue; }
+            if(ev.code == KEY_H) { dispatch_key(APP_KEY_CTRL_H); continue; }
+            if(ev.code == KEY_M) { dispatch_key(APP_KEY_MD_TOGGLE); continue; }
+        }
         // Ctrl+Enter → 发送/保存。同样只能从 evdev 补:键表里 Ctrl+Enter 就是 K_ENTER,
         // tty 那一路和普通回车一样吐 0x0d(见 console_byte_swallowed),分不出来。
         // 只认按下(value==1):按住不放时这块接口虽然不报自动重复,但 uinput 之类开了
