@@ -42,12 +42,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <dirent.h>
+#include <fcntl.h>
 #include <functional>
+#include <linux/fb.h>
 #include <map>
 #include <mutex>
 #include <net/if.h>
 #include <set>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <string>
 #include <thread>
@@ -77,12 +81,20 @@ struct Theme {
     lv_color_t bg;
     lv_color_t fg;
     lv_color_t muted;
-    lv_color_t accent;   // 光标、选区高亮、着重号底色
-    lv_color_t heading;  // markdown 标题
+    lv_color_t accent;     // 光标、选区高亮
+    lv_color_t heading;    // markdown 标题(1-2 级)
+    lv_color_t heading2;   // markdown 标题(3-4 级)
+    lv_color_t heading3;   // markdown 标题(5-6 级)
+    lv_color_t code_bg;    // 行内代码底色
+    lv_color_t code_fg;    // 行内代码文字
+    lv_color_t link;       // 链接
+    lv_color_t quote;      // 引用块
+    lv_color_t marker;     // 列表/序号前缀
+    lv_color_t deco;       // 着重号、波浪线、上下标装饰
 };
 
 // 主题表。bg/fg 是底色与正文,muted 是次要文字(行号、提示、被压暗的行),
-// accent 是光标与选区,heading 是 markdown 标题。
+// accent 是光标与选区;其后是 markdown 排版用的配色,都按主题配好、换主题一起变。
 //
 // id 会被写进设置文件,已经发布出去的 dark/light 不能改名;认不出的 id 一律退回
 // 黑底白字,免得用户存了个已删主题后界面没配色。
@@ -90,19 +102,30 @@ struct ThemeDef {
     const char *id;
     const char *label;
     uint32_t bg, fg, muted, accent, heading;
+    uint32_t heading2, heading3, code_bg, code_fg, link, quote, marker, deco;
 };
 
 static const ThemeDef k_themes[] = {
-    {"dark", "黑底白字", 0x000000, 0xffffff, 0xaaaaaa, 0xffffff, 0x7fb4ff},
-    {"light", "白底黑字", 0xffffff, 0x000000, 0x555555, 0x111111, 0x1f4e79},
-    {"contrast", "高对比", 0x000000, 0xffffff, 0xc8c8c8, 0xffffff, 0xffffff},
-    {"sepia", "纸质 Sepia", 0xf4ecd8, 0x4a3f35, 0x9c8b70, 0x8a6b3f, 0x6b4a24},
-    {"solarized_dark", "Solarized 暗", 0x002b36, 0x839496, 0x586e75, 0x268bd2, 0x2aa198},
-    {"solarized_light", "Solarized 亮", 0xfdf6e3, 0x657b83, 0x93a1a1, 0x268bd2, 0x268bd2},
-    {"gruvbox_dark", "Gruvbox 暗", 0x282828, 0xebdbb2, 0x928374, 0xfe8019, 0x83a598},
-    {"gruvbox_light", "Gruvbox 亮", 0xfbf1c7, 0x3c3836, 0x928374, 0xaf3a03, 0x076678},
-    {"nord", "Nord", 0x2e3440, 0xd8dee9, 0x6c7a96, 0x88c0d0, 0x81a1c1},
-    {"dracula", "Dracula", 0x282a36, 0xf8f8f2, 0x6272a4, 0xbd93f9, 0xff79c6},
+    {"dark", "黑底白字", 0x000000, 0xffffff, 0xaaaaaa, 0xffffff, 0x7fb4ff,
+     0x8be9fd, 0xbd93f9, 0xe6c07b, 0x000000, 0x58a6ff, 0x9aa7b8, 0xf5a97f, 0xff79c6},
+    {"light", "白底黑字", 0xffffff, 0x000000, 0x555555, 0x111111, 0x1f4e79,
+     0x00695c, 0x6a1b9a, 0x455a64, 0xffffff, 0x1565c0, 0x5f6368, 0xb45309, 0xc2185b},
+    {"contrast", "高对比", 0x000000, 0xffffff, 0xc8c8c8, 0xffffff, 0xffffff,
+     0xffff00, 0x00ff88, 0xffea00, 0x000000, 0x00e5ff, 0xd0d0d0, 0xffab00, 0xff5e5e},
+    {"sepia", "纸质 Sepia", 0xf4ecd8, 0x4a3f35, 0x9c8b70, 0x8a6b3f, 0x6b4a24,
+     0x8a4b2a, 0x4f6b52, 0xd9c7a0, 0x3a2f25, 0x2f6b8a, 0x857154, 0xb0652a, 0xb03a48},
+    {"solarized_dark", "Solarized 暗", 0x002b36, 0x839496, 0x586e75, 0x268bd2, 0x2aa198,
+     0x6c71c4, 0xb58900, 0xb58900, 0x002b36, 0x268bd2, 0x93a1a1, 0xcb4b16, 0xd33682},
+    {"solarized_light", "Solarized 亮", 0xfdf6e3, 0x657b83, 0x93a1a1, 0x268bd2, 0x268bd2,
+     0x2aa198, 0x6c71c4, 0xd9d1b8, 0x3f4f55, 0x268bd2, 0x6c858a, 0xcb4b16, 0xd33682},
+    {"gruvbox_dark", "Gruvbox 暗", 0x282828, 0xebdbb2, 0x928374, 0xfe8019, 0x83a598,
+     0xd3869b, 0xfabd2f, 0xfabd2f, 0x282828, 0x7daea3, 0xa89984, 0xfe8019, 0xfb4934},
+    {"gruvbox_light", "Gruvbox 亮", 0xfbf1c7, 0x3c3836, 0x928374, 0xaf3a03, 0x076678,
+     0x427b58, 0x8f3f71, 0xd8cc9e, 0x3c3836, 0x076678, 0x7c6f64, 0xaf3a03, 0x9d0006},
+    {"nord", "Nord", 0x2e3440, 0xd8dee9, 0x6c7a96, 0x88c0d0, 0x81a1c1,
+     0xb48ead, 0xa3be8c, 0xebcb8b, 0x2e3440, 0x88c0d0, 0x8f9ab0, 0xd08770, 0xbf616a},
+    {"dracula", "Dracula", 0x282a36, 0xf8f8f2, 0x6272a4, 0xbd93f9, 0xff79c6,
+     0x8be9fd, 0x50fa7b, 0xf1fa8c, 0x282a36, 0x8be9fd, 0x9aa5ce, 0xffb86c, 0xff5555},
 };
 
 static const ThemeDef *theme_def(const std::string &id) {
@@ -128,6 +151,7 @@ static const Action k_actions[] = {
     {'o', "大纲写作", "\xF3\xB0\x88\x9A", Screen::Outline},      // U+F021A 便签
     {'a', "问 ai", "\xF3\xB1\xAB\xB4", Screen::AiChat},    // U+F1AF4
     {'s', "设置", LV_SYMBOL_SETTINGS, Screen::Settings},
+    {'?', "使用说明", "\xF3\xB0\x9E\x8B", Screen::Help},      // U+F078B
 };
 
 static Theme g_theme;
@@ -338,6 +362,17 @@ enum class ShortcutAction {
     FileManager,
     Help,
     Exit,
+    Bold,
+    Italic,
+    Underline,
+    Highlight,
+    Code,
+    Strike,
+    Link,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
 };
 
 struct ShortcutItem {
@@ -346,12 +381,13 @@ struct ShortcutItem {
     const char *shortcut;
 };
 
-static ShortcutItem g_sc_items[16];
+static ShortcutItem g_sc_items[24];
 static int g_sc_count = 0;
 static int g_sc_sel = 0;
 static int g_sc_scroll = 0;  // 列表首项下标(放不下时滚动)
 static bool g_sc_active = false;
 static lv_obj_t *g_sc_layer = nullptr;
+static const char *g_sc_title = "快捷菜单";
 
 // 所有「复制」统一走这里:更新当前剪贴板,同时记账到剪贴板历史。
 // record=false 用于从历史里选一条粘贴(那次不算新的复制,不重排历史)。
@@ -739,8 +775,6 @@ static std::vector<lv_obj_t *> g_ro_labels;
 static std::vector<lv_obj_t *> g_ro_rules;
 static std::vector<int> g_viewer_line_y;  // 阅读视图每个源行的 y(按行滚动)
 static int g_viewer_scroll = 0;           // 阅读视图首行行号
-static lv_obj_t *g_help_list = nullptr;   // 帮助屏滚动容器
-static int g_help_scroll = 0;             // 帮助屏滚动偏移(px)
 static void md_readonly_create(int x, int y, int w, int h);
 static void md_render_readonly(const std::string &text, int content_w, int line_space,
                                std::vector<int> *line_y_out);
@@ -749,11 +783,23 @@ static void md_render_readonly(const std::string &text, int content_w, int line_
 // 依旧是唯一数据源,这一层只负责按「格」重排并自绘光标/选区/参考线。
 static lv_obj_t *g_vt_view = nullptr;
 static lv_obj_t *g_vt_caret = nullptr;
+// 参考线预渲染成一张 A8 图垫在字下面;逐帧逐个 1px 矩形画会把一次重绘撑到两三千个
+// draw task(实测单帧 180ms),按键就明显跟不上。
+static lv_obj_t *g_vt_guides = nullptr;
+static uint8_t *g_vt_guide_buf = nullptr;
+static int g_vt_guide_w = 0, g_vt_guide_h = 0, g_vt_guide_col = 0, g_vt_guide_style = -1;
+static lv_color_t g_vt_guide_color {};
 static std::vector<lv_obj_t *> g_vt_cols;   // 每列一个标签(字符以 \n 竖排)
 static std::vector<lv_obj_t *> g_vt_marks;  // 选区高亮块(池化复用)
 static std::vector<lv_obj_t *> g_vt_cells;  // 带样式的列改用逐格标签
 static std::vector<lv_obj_t *> g_vt_prompt_cols;  // 竖排提示词自己的列标签
+// 上一次写进每个标签的文字。lv_label_set_text 每次都整段重新量宽并让整块失效,
+// 内容没变的列/格跳过它,重绘就只落在真正动过的列上。
+static std::vector<std::string> g_vt_col_txt;
+static std::vector<std::string> g_vt_cell_txt;
+static std::vector<std::string> g_vt_prompt_txt;
 static int g_ed_sel_anchor = -1;            // 编辑器选区锚点(字节),-1 = 无选区;横排/竖排共用
+static bool g_ed_text_dirty = true;         // 正文自上次重排后改过字
 static int g_vt_scroll = 0;                 // 首列列号
 static VerticalLayoutMetrics g_vt_m;        // 当前排版度量
 static VerticalData g_vt_data;              // 上一帧的格数据(导航复用)
@@ -863,8 +909,207 @@ static std::string g_dict_query;
 static std::vector<int> g_dict_filtered;
 static std::vector<IME::UserEntryView> g_dict_entries;
 static lv_obj_t *g_dict_text = nullptr;
+// 一次性后台任务:网络请求放线程里跑,结果由主线程 tick 取回,避免 UI 被 curl 卡住。
+struct AsyncOp {
+    std::atomic<bool> busy{false};
+    std::atomic<bool> ready{false};
+    std::mutex mutex;
+    bool ok = false;
+    std::string value;
+    std::string error;
+};
+
+static void async_op_start(AsyncOp &op, std::function<void(bool &, std::string &, std::string &)> fn) {
+    op.ready.store(false, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(op.mutex);
+        op.ok = false;
+        op.value.clear();
+        op.error.clear();
+    }
+    op.busy.store(true, std::memory_order_release);
+    try {
+        std::thread([&op, fn = std::move(fn)]() {
+            bool ok = false;
+            std::string value, error;
+            try {
+                fn(ok, value, error);
+            } catch(const std::exception &e) {
+                error = e.what() && *e.what() ? e.what() : "内部错误";
+            } catch(...) {
+                error = "内部错误";
+            }
+            try {
+                std::lock_guard<std::mutex> lk(op.mutex);
+                op.ok = ok;
+                op.value = std::move(value);
+                op.error = std::move(error);
+            } catch(...) {
+            }
+            op.ready.store(true, std::memory_order_release);
+            op.busy.store(false, std::memory_order_release);
+        }).detach();
+    } catch(...) {
+        try {
+            std::lock_guard<std::mutex> lk(op.mutex);
+            op.ok = false;
+            op.error = "无法启动后台任务";
+        } catch(...) {
+        }
+        op.ready.store(true, std::memory_order_release);
+        op.busy.store(false, std::memory_order_release);
+    }
+}
+
+static bool async_op_take(AsyncOp &op, bool &ok, std::string &value, std::string &error) {
+    if(!op.ready.load(std::memory_order_acquire)) return false;
+    op.ready.store(false, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(op.mutex);
+    ok = op.ok;
+    value = std::move(op.value);
+    error = std::move(op.error);
+    op.value.clear();
+    op.error.clear();
+    return true;
+}
+
+// WiFi 管理页/电源开关:wpa_cli 和 dhcpcd 都可能卡十几秒到 45 秒,不能放在 UI
+// 线程上。管理页同一时刻只跑一个后台任务,结果由 wifi_poll 取回。
+struct WifiAsyncResult {
+    bool ok = false;
+    bool powered = false;
+    bool has_snapshot = false;
+    bool has_status = false;
+    bool has_scan = false;
+    bool has_saved = false;
+    WifiStatus status;
+    std::vector<WifiNetwork> scan;
+    std::vector<WifiSavedNetwork> saved;
+    std::string message;
+    std::string error;
+};
+static std::atomic<bool> g_wifi_task_busy{false};
+static std::atomic<bool> g_wifi_task_ready{false};
+static std::mutex g_wifi_task_mutex;
+static WifiAsyncResult g_wifi_task_result;
+static std::string g_wifi_task_hint;
+static WifiStatus g_wifi_status_cache;
+static AsyncOp g_wifi_power_op;
+static bool g_wifi_power_want_on = false;
+
+static void wifi_worker_snapshot(WifiAsyncResult &r, bool want_scan, bool want_saved) {
+    r.has_snapshot = true;
+    r.powered = g_wifi.powered();
+    if(!r.powered) {
+        if(want_scan) r.has_scan = true;
+        if(want_saved) r.has_saved = true;
+        return;
+    }
+    if(want_scan) {
+        r.scan = g_wifi.scan();
+        r.has_scan = true;
+    }
+    if(want_saved) {
+        r.saved = g_wifi.list_networks();
+        r.has_saved = true;
+    }
+    r.status = g_wifi.status();
+    r.has_status = true;
+}
+
+static bool wifi_task_start(std::function<void(WifiAsyncResult &)> fn) {
+    // ready 还没被 wifi_poll 取走时别开新任务,否则会覆盖上一份结果
+    if(g_wifi_task_busy.load() || g_wifi_task_ready.load()) return false;
+    if(g_wifi_task_busy.exchange(true, std::memory_order_acq_rel)) return false;
+    g_wifi_task_ready.store(false, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(g_wifi_task_mutex);
+        g_wifi_task_result = WifiAsyncResult{};
+    }
+    try {
+        std::thread([fn = std::move(fn)]() {
+            WifiAsyncResult r;
+            try {
+                fn(r);
+            } catch(const std::exception &e) {
+                r.ok = false;
+                r.error = e.what() && *e.what() ? e.what() : "内部错误";
+            } catch(...) {
+                r.ok = false;
+                r.error = "内部错误";
+            }
+            try {
+                std::lock_guard<std::mutex> lk(g_wifi_task_mutex);
+                g_wifi_task_result = std::move(r);
+            } catch(...) {
+            }
+            g_wifi_task_ready.store(true, std::memory_order_release);
+            g_wifi_task_busy.store(false, std::memory_order_release);
+        }).detach();
+    } catch(...) {
+        try {
+            std::lock_guard<std::mutex> lk(g_wifi_task_mutex);
+            g_wifi_task_result = WifiAsyncResult{};
+            g_wifi_task_result.error = "无法启动后台任务";
+        } catch(...) {
+        }
+        g_wifi_task_hint.clear();
+        g_wifi_task_ready.store(true, std::memory_order_release);
+        g_wifi_task_busy.store(false, std::memory_order_release);
+    }
+    return true;
+}
+
+static bool wifi_refresh_start(bool saved) {
+    if(g_wifi_task_busy.load() || g_wifi_task_ready.load()) return false;
+    g_wifi_task_hint = saved ? "读取已保存网络..." : "扫描网络中...";
+    bool started = wifi_task_start([saved](WifiAsyncResult &r) {
+        wifi_worker_snapshot(r, !saved, saved);
+        r.ok = true;
+    });
+    if(!started) g_wifi_task_hint.clear();
+    return started;
+}
+
+static bool wifi_action_start(std::function<bool(std::string &)> act, bool refresh_saved, bool refresh_scan) {
+    bool started = wifi_task_start([act = std::move(act), refresh_saved, refresh_scan](WifiAsyncResult &r) {
+        std::string msg;
+        r.ok = act(msg);
+        r.message = msg;
+        if(!r.ok && r.error.empty()) r.error = msg;
+        wifi_worker_snapshot(r, refresh_scan, refresh_saved);
+    });
+    return started;
+}
+
+static bool wifi_power_start(bool on) {
+    if(g_wifi_power_op.busy.load() || g_wifi_power_op.ready.load()) return false;
+    g_wifi_power_want_on = on;
+    async_op_start(g_wifi_power_op, [on](bool &ok, std::string &value, std::string &error) {
+        std::string m;
+        ok = g_wifi.set_power(on, m);
+        if(ok) value = m.empty() ? (on ? std::string("WiFi 已开启") : std::string("WiFi 已关闭")) : m;
+        else error = m.empty() ? "WiFi 电源切换失败" : m;
+    });
+    return true;
+}
+
+static void wifi_disconnect_async() {
+    try {
+        std::thread([]() {
+            try {
+                std::string msg;
+                g_wifi.disconnect(msg);
+            } catch(...) {
+            }
+        }).detach();
+    } catch(...) {
+    }
+}
+
 static std::string g_sync_message;
 static bool g_sync_done = false;
+static AsyncOp g_sync_op;
 // 输入线程里按 Q 会直接写它,主循环每 5ms 读一次,必须是原子量
 static std::atomic<bool> g_should_quit{false};
 static std::atomic<bool> g_reload_requested{false};
@@ -891,8 +1136,42 @@ static std::vector<int> main_action_indices(bool has_entries) {
     return idx;
 }
 
-// 正文行距。着重号画在字脚下面,行挨太紧会蹭到下一行,必须留出余量。
-static constexpr int k_md_line_space = 6;
+// 默认正文行距。着重号画在字脚下面,行挨太紧会蹭到下一行,必须留出余量。
+static constexpr int k_md_line_space_default = 6;
+
+// 段落之间的空行比普通行多留半行,不然两段挨在一起分不出界。
+// 代码块里的空行只是代码的一部分,不加。
+static bool md_blank_line(const std::string &raw) {
+    for(unsigned char c : raw)
+        if(c != ' ' && c != '\t' && c != '\r') return false;
+    return true;
+}
+
+// md_build_line 会把这样的行当成分隔线,排版时单独 y += line_h、不加段距。
+static bool md_rule_like(const std::string &raw, bool in_code) {
+    if(in_code) return false;
+    size_t lead = 0;
+    while(lead < raw.size() && raw[lead] == ' ') lead++;
+    std::string t = raw.substr(lead);
+    return t.rfind("```", 0) == 0 || t.rfind("~~~", 0) == 0 || md_is_rule(t);
+}
+
+// 段距:一行一段的写法(回车分段)靠行尾加半行;空行本身已经是一整行白,
+// 它前面的段落就不再重复加,免得空行两侧双倍拉开。但半行要算在空行前面:
+// 光标停在空行上时,行顶才对得上输入文字后的位置,不会一打字整行往下跳。
+static int md_para_extra(const std::vector<std::string> &lines, size_t i,
+                         const std::vector<char> &in_code, int line_h) {
+    if(in_code[i]) return 0;
+    if(md_blank_line(lines[i])) {
+        // 连续空行里只有后续空行还留半行(首行空行前那半行已由上一行承担),
+        // 总高度和以前一致;文档开头、代码行、分隔线之后没有上一行承担。
+        if(i == 0 || in_code[i - 1] || md_blank_line(lines[i - 1]) ||
+           md_rule_like(lines[i - 1], in_code[i - 1] != 0))
+            return line_h / 2;
+        return 0;
+    }
+    return line_h / 2;
+}
 
 static void render();
 static void goto_screen(Screen s);
@@ -903,6 +1182,8 @@ static void editor_md_refresh();
 static void editor_md_create(int x, int y, int w, int h, int content_w);
 static void editor_record_undo();
 static void editor_vt_refresh();
+static void vt_guides_release();
+static void obj_show(lv_obj_t *o);
 static void editor_vt_create(int x, int y, int w, int h);
 static bool editor_vertical();
 static void editor_sel_style_plain();
@@ -996,7 +1277,7 @@ static const char *k_bat_level[10] = {
 };
 
 static std::string battery_percent_label() {
-    // 逐键刷新状态栏时会反复调用,电池读得慢又变得少,这里缓存 30 秒
+    // 逐键刷新状态栏时会反复调用,读的是几个小文件,缓存 5 秒和状态栏刷新同步
     static std::string cache;
     static uint32_t next_ms = 0;
     uint32_t now = lv_tick_get();
@@ -1027,7 +1308,7 @@ static std::string battery_percent_label() {
     const char *sign = status == "Charging" ? "\xef\x9c\x81" : "\xef\x9c\x80";
     cache = (pct < 0 ? std::string(k_bat_level[0]) : std::string(k_bat_level[level])) + sign +
             (pct < 0 ? "--" : std::to_string(pct)) + "%";
-    next_ms = now + 30000;
+    next_ms = now + 5000;
     return cache;
 }
 
@@ -2076,8 +2357,11 @@ static void outline_remove_file(const std::string &project, const std::string &f
 
 static void apply_theme_values() {
     const ThemeDef &t = *theme_def(g_settings.theme());
-    g_theme = {lv_color_hex(t.bg), lv_color_hex(t.fg), lv_color_hex(t.muted),
-               lv_color_hex(t.accent), lv_color_hex(t.heading)};
+    g_theme = {lv_color_hex(t.bg),    lv_color_hex(t.fg),       lv_color_hex(t.muted),
+               lv_color_hex(t.accent), lv_color_hex(t.heading), lv_color_hex(t.heading2),
+               lv_color_hex(t.heading3), lv_color_hex(t.code_bg), lv_color_hex(t.code_fg),
+               lv_color_hex(t.link), lv_color_hex(t.quote),   lv_color_hex(t.marker),
+               lv_color_hex(t.deco)};
 }
 
 static void base_style(lv_obj_t *obj) {
@@ -2420,6 +2704,7 @@ static void clear_root() {
     g_viewer_line_y.clear();
     g_vt_view = nullptr;
     g_vt_caret = nullptr;
+    vt_guides_release();
     g_editor_exit_dlg = nullptr;
     g_quit_dlg = nullptr;
     g_quit_asking = false;
@@ -2431,6 +2716,9 @@ static void clear_root() {
     g_vt_marks.clear();
     g_vt_cells.clear();
     g_vt_prompt_cols.clear();
+    g_vt_col_txt.clear();
+    g_vt_cell_txt.clear();
+    g_vt_prompt_txt.clear();
     g_vt_box_rects.clear();
     g_vt_deco_rects.clear();
     g_ed_sel_anchor = -1;
@@ -2672,7 +2960,12 @@ static std::string editor_right_text() {
 
 static void refresh_ime_status() {
     if(g_screen != Screen::Editor || !g_status_right) return;
-    lv_label_set_text(g_status_right, editor_right_text().c_str());
+    // 组字时每键都会走到这里,但输入法状态几分钟才变一次;文本没变就别碰标签
+    // —— lv_label_set_text 会无条件把整条状态栏(约 1021x45)标脏重画。
+    std::string s = editor_right_text();
+    const char *cur = lv_label_get_text(g_status_right);
+    if(cur && s == cur) return;
+    lv_label_set_text(g_status_right, s.c_str());
 }
 
 // 横排候选框:上行编码、中间分隔线、下行候选。分页固定 5 个交给后端,这里不再回喂
@@ -2725,8 +3018,8 @@ static void ime_bar_layout_horizontal(int x, int y, int max_w) {
 }
 
 // 竖排:正文是一列列竖着的字,候选条排在光标那一列旁边竖着铺开,一行一个候选。
-// 分页固定 9 个,框体高度也就按满页 9 行定死,候选不够一页也不缩;整块在竖直方向
-// 固定居中,不跟着光标上下跑——否则每敲一个字框就跳一下,反而看不清候选。
+// 框顶按满页 9 行的高度在竖直方向固定居中,不跟着光标上下跑——否则每敲一个字框
+// 就跳一下,反而看不清候选;框高则按实际候选数缩底边,rime 每页 5 个就只画 5 行。
 static void ime_bar_layout_vertical() {
     const lv_font_t *f = ime_font();
     int lh = ime_line_h();
@@ -2768,18 +3061,23 @@ static void ime_bar_layout_vertical() {
     int box_w = wmax + kImePad * 2 + 2;
     if(box_w < 120) box_w = 120;
     if(box_w > 320) box_w = 320;
-    int box_h = ime_bar_h(kRows * row_h);
+    // 框高按这次真正拿到的候选数定。rime 的分页是方案里定死的(雾凇 5 个),
+    // 按满页 9 行留空会每键白画四行空框;定位仍按满页高度算,候选少时只缩底边,
+    // 框顶不跟着上下跳。
+    int rows = c.empty() ? 1 : (int)c.size();
+    int full_h = ime_bar_h(kRows * row_h);
+    int box_h = ime_bar_h(rows * row_h);
     int x = caret_on ? cc.x1 - box_w - 6 : va.x1 + 6;  // 左右仍贴着光标那一列
     if(x < 8) x = (caret_on ? cc.x2 + 6 : va.x1 + 6);
     if(x + box_w > 1016) x = 1016 - box_w;
     if(x < 8) x = 8;
-    int y = va.y1 + (va.y2 - va.y1 + 1 - box_h) / 2;
-    if(y + box_h > chrome_bottom()) y = chrome_bottom() - box_h;
+    int y = va.y1 + (va.y2 - va.y1 + 1 - full_h) / 2;
+    if(y + full_h > chrome_bottom()) y = chrome_bottom() - full_h;
     if(y < 8) y = 8;
 
     lv_label_set_text(g_ime_head, head.c_str());
     lv_label_set_text(g_ime_cands, s.c_str());
-    ime_bar_place(box_w - kImePad * 2 - 2, kRows * row_h, row_h - lh);
+    ime_bar_place(box_w - kImePad * 2 - 2, rows * row_h, row_h - lh);
     lv_obj_set_pos(g_ime_bar, x, y);
     lv_obj_set_size(g_ime_bar, box_w, box_h);
 }
@@ -3103,10 +3401,25 @@ static void render_main() {
     draw_status_bar(main_status_text(), true);
 }
 
+// FNV-1a。64 位主机用 64 位参数,32 位设备用 32 位参数(截断 64 位初值反而更差)。
+static size_t fnv1a_init() {
+    return sizeof(size_t) == 8 ? (size_t)0xcbf29ce484222325ULL : (size_t)0x811c9dc5u;
+}
+static size_t fnv1a_append(size_t h, const char *data, size_t len) {
+    const size_t prime = sizeof(size_t) == 8 ? (size_t)0x100000001b3ULL : (size_t)0x01000193u;
+    for(size_t i = 0; i < len; ++i) {
+        h ^= (unsigned char)data[i];
+        h *= prime;
+    }
+    return h;
+}
+
 // 正文和上次保存/载入时是否一致。直接比哈希,不依赖 LVGL 的文本变更事件。
+// 直接在 C 串上算,省掉 std::hash<std::string> 隐式构造临时串的整篇正文拷贝。
 static size_t editor_text_hash() {
     const char *t = g_editor ? lv_textarea_get_text(g_editor) : nullptr;
-    return std::hash<std::string>{}(t ? t : "");
+    if(!t) t = "";
+    return fnv1a_append(fnv1a_init(), t, strlen(t));
 }
 
 static void editor_mark_clean() {
@@ -3177,6 +3490,10 @@ static void quit_confirm_key(int key) {
     }
 }
 
+// 正文只在真正增删/替换时发 VALUE_CHANGED。竖排每键整篇重排很贵,靠这个脏位
+// 让组字、翻页、选候选这些没动字的按键不再白重排一遍。
+static void editor_text_changed_cb(lv_event_t *) { g_ed_text_dirty = true; }
+
 static void render_editor() {
     clear_root();
     int editor_y = ui_px(8);
@@ -3196,11 +3513,12 @@ static void render_editor() {
     lv_obj_set_size(g_editor, 1008, editor_h);
     base_style(g_editor);
     if(g_editor_font) lv_obj_set_style_text_font(g_editor, g_editor_font, 0);
-    lv_obj_set_style_text_line_space(g_editor, k_md_line_space, 0);
+    lv_obj_set_style_text_line_space(g_editor, g_settings.line_spacing(), 0);
     lv_obj_set_style_border_width(g_editor, 0, 0);
     lv_obj_set_style_pad_all(g_editor, 0, 0);
     lv_textarea_set_one_line(g_editor, false);
     lv_textarea_set_cursor_click_pos(g_editor, true);
+    lv_obj_add_event_cb(g_editor, editor_text_changed_cb, LV_EVENT_VALUE_CHANGED, nullptr);
     std::string initial;
     if(!g_file_edit_path.empty()) initial = read_whole_file(g_file_edit_path);
     if(!g_ol.editPath.empty()) initial = outline_read_file(g_ol.editPath);
@@ -3254,11 +3572,17 @@ static void render_editor() {
     } else {
         editor_sel_style_plain();
     }
+    // 刚才的初始渲染已经把正文排好了,后面按键按脏位判断即可。
+    g_ed_text_dirty = false;
     create_ime_bar();
     update_ime_bar();
     draw_status_bar(!g_recovery_meta.empty() ? ("已恢复草稿  " + editor_status_text()) : editor_status_text(),
                     false, editor_right_text());
     draw_file_panel();
+    // 候选条建好之后状态栏等兄弟节点又压了上来,这里趁本帧整屏重绘把它提回最上层。
+    // 留到首次组字才 move 的话,lv_obj_move_to_index() 会把父对象(整屏)标脏,
+    // 白白多画一整屏。
+    if(g_ime_bar) lv_obj_move_foreground(g_ime_bar);
     // 重新载入的正文就是"干净"的基准,之后的改动才算未保存
     editor_mark_clean();
     if(g_editor_exit_asking) draw_editor_exit_confirm();
@@ -3571,7 +3895,7 @@ static void render_viewer() {
     clear_root();
     label(g_root, g_view_file, 8, 8, 1008, 32);
     md_readonly_create(8, ui_px(48), 1008, chrome_bottom() - ui_px(48));
-    md_render_readonly(g_journal.read_entry(g_view_file), 1008, k_md_line_space, &g_viewer_line_y);
+    md_render_readonly(g_journal.read_entry(g_view_file), 1008, g_settings.line_spacing(), &g_viewer_line_y);
     if(g_viewer_scroll >= (int)g_viewer_line_y.size()) g_viewer_scroll = (int)g_viewer_line_y.size() - 1;
     if(g_viewer_scroll < 0) g_viewer_scroll = 0;
     if(!g_viewer_line_y.empty())
@@ -3596,7 +3920,7 @@ static void render_history() {
         label(g_root, "历史 " + history_filename_label(v.filename), 8, 8, 1008, 32);
         md_readonly_create(8, ui_px(48), 1008, chrome_bottom() - ui_px(48));
         md_render_readonly(g_journal.read_history_version(g_history_file, v.filename), 1008,
-                           k_md_line_space, &g_viewer_line_y);
+                           g_settings.line_spacing(), &g_viewer_line_y);
         int idx = g_history_preview_scroll;
         if(idx >= (int)g_viewer_line_y.size()) idx = (int)g_viewer_line_y.size() - 1;
         if(idx < 0) idx = 0;
@@ -4814,6 +5138,9 @@ static std::vector<std::pair<std::string, std::string>> setting_options(const st
     if(k == "input_mode") {
         std::vector<std::pair<std::string, std::string>> v = {{"builtin", "内置"},
                                                               {"fcitx5_rime", "fcitx5+rime"}};
+#ifdef PJOURNAL_HAS_RIME
+        v.push_back({"rime", "rime直连"});
+#endif
 #ifdef PJOURNAL_HAS_YONG
         v.push_back({"yong", "yong"});
 #endif
@@ -4857,6 +5184,13 @@ static std::vector<std::pair<std::string, std::string>> setting_options(const st
         for(int n = lo; n <= hi; n += 2) o.push_back({std::to_string(n), std::to_string(n)});
         return o;
     }
+    if(k == "line_spacing") {
+        std::vector<std::pair<std::string, std::string>> o;
+        for(int n : {0, 2, 4, 6, 8, 10, 12, 16, 20, 24})
+            o.push_back({std::to_string(n),
+                         std::to_string(n) + " px" + (n == k_md_line_space_default ? "（默认）" : "")});
+        return o;
+    }
     if(k == "font_file") {
         std::vector<std::pair<std::string, std::string>> o;
         for(const auto &f : g_fonts.fonts()) o.push_back({f.path, f.path});
@@ -4897,6 +5231,7 @@ static std::string setting_current_value(const std::string &k) {
     if(k == "font_size") return std::to_string(g_settings.font_size());
     if(k == "ime_font_size") return std::to_string(g_settings.ime_font_size());
     if(k == "ui_font_size") return std::to_string(g_settings.ui_font_size());
+    if(k == "line_spacing") return std::to_string(g_settings.line_spacing());
     if(k == "font_file") return g_settings.font_file().empty() ? g_fonts.default_font_path() : g_settings.font_file();
     if(k == "font_bold_file") return g_settings.font_bold_file();
     if(k == "font_italic_file") return g_settings.font_italic_file();
@@ -4945,6 +5280,15 @@ static void setting_apply(const std::string &k, const std::string &v) {
         g_linux_ime.begin();
         update_ime_bar();
     }
+    if(k == "font_file") g_fonts.reset_fallbacks();
+    if(k == "font_file" || k == "font_bold_file" || k == "font_italic_file" ||
+       k == "font_size" || k == "ime_font_size" || k == "ui_font_size")
+        app_ui_reload_font();
+    if(k == "backlight") backlight_set_percent(atoi(v.c_str()));
+    if(k == "wifi_power") {
+        // 真正给射频断电/上电;列表里的开/关读的是驱动实际状态
+        wifi_power_start(v == "1");
+    }
     if(k == "font_file" || k == "font_bold_file" || k == "font_italic_file") app_ui_reload_font();
     if(k == "backlight") backlight_set_percent(atoi(v.c_str()));
     // 输入法设置改了要立即生效,不能让用户重启(模糊音缓存/整句等快照都在 IME 里)
@@ -4982,14 +5326,37 @@ static std::string vertical_style_label() {
     return "实线";
 }
 
+// 设置页只拿 WiFi 状态当显示值,不必每次重画都 fork 两次 wpa_cli。
+static const WifiStatus &settings_wifi_status() {
+    static WifiStatus st;
+    static uint32_t next_ms = 0;
+    static bool last_powered = false;
+    uint32_t now = lv_tick_get();
+    const bool powered = g_wifi.powered();
+    if(powered != last_powered) {
+        last_powered = powered;
+        next_ms = 0;  // 电源刚切换过,别等 5 秒才刷新
+    }
+    if(next_ms == 0 || (int32_t)(now - next_ms) >= 0) {
+        // 射频断电时 wpa_cli 只会空转,不必每 5 秒 fork 两次
+        st = powered ? g_wifi.status() : WifiStatus{};
+        next_ms = now + 5000;
+    }
+    return st;
+}
+
 static std::vector<SetItem> settings_items() {
     std::string im = g_settings.input_mode();
-    std::string input = im == "fcitx5_rime" ? "fcitx5+rime" : im == "yong" ? "yong" : "内置";
+    std::string input = im == "fcitx5_rime" ? "fcitx5+rime"
+                        : im == "rime" ? "rime直连"
+                        : im == "yong" ? "yong"
+                                       : "内置";
     std::string appModeLabel = "个人日记";
     if(g_settings.app_mode() == "quick") appModeLabel = "快捷编辑";
     else if(g_settings.app_mode() == "file") appModeLabel = "文件编辑";
     IME &ime = IME::getInstance();
     ime.ensureUserDictLoaded();
+    const WifiStatus &wst = settings_wifi_status();
     std::vector<SetItem> v = {
         {"theme", "主题", theme_def(g_settings.theme())->label},
         {"app_mode", "工作模式", appModeLabel},
@@ -5017,9 +5384,10 @@ static std::vector<SetItem> settings_items() {
         {"ime_sentence", "整句候选", g_settings.imeSentence() ? "开" : "关"},
         {"ime_doc_context", "正文词优先", g_settings.imeDocContext() ? "开" : "关"},
         {"ime_candidate_highlight", "候选高亮", g_settings.imeCandidateHighlight() ? "开" : "关"},
-        {"wifi", "WiFi管理", g_wifi.status().connected ? ("已连接 " + g_wifi.status().ssid) : "未连接"},
+        {"wifi", "WiFi管理", wst.connected ? ("已连接 " + wst.ssid) : "未连接"},
         {"md_render", "Markdown渲染", g_settings.markdown_render() ? "开" : "关"},
         {"first_line_indent", "首行缩进", g_settings.first_line_indent() ? "开" : "关"},
+        {"line_spacing", "行距", setting_option_label("line_spacing", std::to_string(g_settings.line_spacing()))},
         {"version_history", "历史版本", g_settings.version_history() ? "开" : "关"},
         {"auto_save", "自动保存", g_settings.auto_save() ? "开" : "关"},
         {"recovery_draft", "恢复草稿", g_settings.recovery_draft() ? "开" : "关"},
@@ -5168,10 +5536,15 @@ static void render_setting_text() {
 
 static void render_wifi() {
     clear_root();
-    WifiStatus st = g_wifi.status();
-    label(g_root, std::string("WiFi管理  ") + (g_wifi_saved_mode ? "已保存" : "扫描") + "  " +
-                      (st.connected ? ("已连接 " + st.ssid + " " + st.ip) : st.state),
-          8, 8, 1008, 32);
+    const bool powered = g_wifi.powered();
+    const WifiStatus st = powered ? g_wifi_status_cache : WifiStatus{};
+    std::string title = "WiFi管理  ";
+    if(!powered) title += "已关闭";
+    else
+        title += std::string(g_wifi_saved_mode ? "已保存" : "扫描") + "  " +
+                 (st.connected ? ("已连接 " + st.ssid + " " + st.ip) : st.state);
+    if(!g_wifi_task_hint.empty()) title += "  " + g_wifi_task_hint;
+    label(g_root, title, 8, 8, 1008, 32);
     lv_obj_t *scan_tab = box(g_root, 8, 44, 170, 34, !g_wifi_saved_mode);
     tap_on(scan_tab, [](int, int) { g_wifi_saved_mode = false; render(); });
     lv_obj_t *scan_txt = label(scan_tab, "扫描网络", 0, 4, 162, 24);
@@ -5184,7 +5557,6 @@ static void render_wifi() {
     if(g_wifi_saved_mode) lv_obj_set_style_text_color(saved_txt, g_theme.bg, 0);
 
     if(g_wifi_saved_mode) {
-        if(g_wifi_saved_entries.empty()) g_wifi_saved_entries = g_wifi.list_networks();
         if(g_wifi_saved_sel >= (int)g_wifi_saved_entries.size()) g_wifi_saved_sel = (int)g_wifi_saved_entries.size() - 1;
         if(g_wifi_saved_sel < 0) g_wifi_saved_sel = 0;
         int vis = visible_rows_from(88, 50, 1);
@@ -5198,8 +5570,13 @@ static void render_wifi() {
             lv_label_set_long_mode(l, LV_LABEL_LONG_CLIP);
             if(idx == g_wifi_saved_sel) lv_obj_set_style_text_color(l, g_theme.bg, 0);
         }
+        if(g_wifi_saved_entries.empty()) {
+            std::string tip = g_wifi_task_busy.load() ? (g_wifi_task_hint.empty() ? std::string("请稍候...") : g_wifi_task_hint)
+                                                      : (powered ? std::string("暂无已保存网络") : std::string("WiFi 电源已关闭"));
+            lv_obj_t *m = label_raw(g_root, tip, 0, 220, screen_w(), 40);
+            lv_obj_set_style_text_align(m, LV_TEXT_ALIGN_CENTER, 0);
+        }
     } else {
-        if(g_wifi_entries.empty()) g_wifi_entries = g_wifi.scan();
         if(g_wifi_sel >= (int)g_wifi_entries.size()) g_wifi_sel = (int)g_wifi_entries.size() - 1;
         if(g_wifi_sel < 0) g_wifi_sel = 0;
         int vis = visible_rows_from(88, 50, 1);
@@ -5212,6 +5589,12 @@ static void render_wifi() {
             lv_obj_t *l = label(r, n.ssid + "  " + n.signal + "dBm  " + n.flags, 6, 7, 988, 30);
             lv_label_set_long_mode(l, LV_LABEL_LONG_CLIP);
             if(idx == g_wifi_sel) lv_obj_set_style_text_color(l, g_theme.bg, 0);
+        }
+        if(g_wifi_entries.empty()) {
+            std::string tip = g_wifi_task_busy.load() ? (g_wifi_task_hint.empty() ? std::string("请稍候...") : g_wifi_task_hint)
+                                                      : (powered ? std::string("暂无网络，按 r 刷新") : std::string("WiFi 电源已关闭"));
+            lv_obj_t *m = label_raw(g_root, tip, 0, 220, screen_w(), 40);
+            lv_obj_set_style_text_align(m, LV_TEXT_ALIGN_CENTER, 0);
         }
     }
     g_wifi_password = lv_textarea_create(g_root);
@@ -5464,70 +5847,558 @@ static void render_sync() {
     draw_status_bar(g_sync_done ? "同步完成" : "WebDAV");
 }
 
+// ── 使用说明 ────────────────────────────────────────────────────────
+// 照 pjournal-esp32 的 README 整理成本版实际按键。左侧章节、右侧条目，
+// 全部颜色取自当前主题(g_theme)，换主题重绘即可生效；↑↓ 滚动，←→ 翻章。
+enum : uint8_t { kHelpBlank, kHelpSection, kHelpKey, kHelpBody, kHelpNote };
+
+struct HelpLine {
+    uint8_t kind;
+    const char *key;
+    const char *text;
+};
+
+struct HelpChapter {
+    const char *title;
+    const HelpLine *lines;
+    int count;
+};
+
+static const HelpLine k_help_start[] = {
+    {kHelpBody, nullptr,
+     "pjournal-lvgl 是运行在 Linux 帧缓冲上的个人日记工具：写作、任务管理、大纲、灵感、"
+     "AI 对话等都在这一个界面里完成。"},
+    {kHelpBody, nullptr, "数据全部保存在本地；WebDAV 同步和 AI 功能需要联网，并在设置里填好账号。"},
+    {kHelpSection, nullptr, "快速开始"},
+    {kHelpKey, "Ctrl+?/?", "随时打开本说明"},
+    {kHelpKey, "Ctrl+Q", "退出程序，会先弹出确认框"},
+    {kHelpKey, "Alt+I", "打开灵感面板"},
+    {kHelpKey, "Alt+V", "剪贴板历史，保留最近 20 条"},
+    {kHelpNote, nullptr, "界面文字为中文；所有文本与文件均按 UTF-8 处理。"},
+    {kHelpNote, nullptr, "字体优先从 ~/.fonts 加载 TTF/OTF，可在设置里更换正文字体。"},
+    {kHelpSection, nullptr, "保存与恢复"},
+    {kHelpBody, nullptr, "日记按日期保存在设置里的「保存位置」，一天一篇，文件名由日期生成。"},
+    {kHelpKey, "Ctrl+S", "立即保存当前内容"},
+    {kHelpBody, nullptr,
+     "开启「自动保存」后，停止输入一段时间会自动落盘；「恢复草稿」会在异常退出后"
+     "下次进入时提示恢复。"},
+    {kHelpSection, nullptr, "三种工作模式"},
+    {kHelpBody, nullptr,
+     "设置→工作模式：个人日记（默认）、快捷编辑（F1-F10 编辑十个固定文件）、"
+     "文件编辑（直接打开任意文件）。"},
+};
+
+static const HelpLine k_help_main[] = {
+    {kHelpBody, nullptr, "首页上方是日历，下方是一排功能入口，最底部是状态栏。"},
+    {kHelpBody, nullptr, "写过日记的日期显示 ✓，已经过去但没有记录的日期显示圆点。"},
+    {kHelpSection, nullptr, "导航"},
+    {kHelpKey, "← → / h l", "左右移动选中项"},
+    {kHelpKey, "↑ ↓ / j k", "同样可以移动，到两端就停住"},
+    {kHelpKey, "Enter", "打开选中的功能"},
+    {kHelpKey, "Home / End", "跳到第一项 / 最后一项"},
+    {kHelpSection, nullptr, "功能入口"},
+    {kHelpKey, "p", "提示写作：随机写作提示 + 编辑器"},
+    {kHelpKey, "f", "自由写作：空白编辑器"},
+    {kHelpKey, "m", "模板日记：按设置里的模板新建"},
+    {kHelpKey, "v", "查看过往日记"},
+    {kHelpKey, "w", "同步到 WebDAV"},
+    {kHelpKey, "t", "写作计划（GTD）"},
+    {kHelpKey, "o", "大纲写作"},
+    {kHelpKey, "a", "问 AI：全屏对话"},
+    {kHelpKey, "s", "设置"},
+    {kHelpSection, nullptr, "状态栏"},
+    {kHelpBody, nullptr, "底部显示连续天数、总篇数、今日篇数；右侧是时间、电池与输入法状态。"},
+    {kHelpNote, nullptr, "周视图 / 月视图在设置→主页视图切换。"},
+};
+
+static const HelpLine k_help_editor[] = {
+    {kHelpBody, nullptr,
+     "编辑器支持 Markdown 实时渲染、标题折叠、查找替换、撤销重做、版本历史、"
+     "AI 润色与剪贴板。"},
+    {kHelpSection, nullptr, "输入与光标"},
+    {kHelpKey, "方向键", "移动光标"},
+    {kHelpKey, "Shift+方向键", "选择文本（没在组字时）"},
+    {kHelpKey, "Home / End", "行首 / 行尾"},
+    {kHelpKey, "PgUp / PgDn", "上下翻页"},
+    {kHelpKey, "Ctrl+Space", "开关输入法"},
+    {kHelpSection, nullptr, "编辑操作"},
+    {kHelpKey, "Ctrl+S", "保存"},
+    {kHelpKey, "Ctrl+A", "全选"},
+    {kHelpKey, "Ctrl+C/X/V", "复制 / 剪切 / 粘贴"},
+    {kHelpKey, "Ctrl+B/I/U/H", "选中文字加粗 / 斜体 / 下划线 / 高亮"},
+    {kHelpKey, "Ctrl+@/^", "选中文字代码化 / 加删除线"},
+    {kHelpKey, "Ctrl+Z", "撤销"},
+    {kHelpKey, "Ctrl+R/Shift+Z", "重做"},
+    {kHelpKey, "Alt+V", "剪贴板历史"},
+    {kHelpKey, "Ctrl+/", "查找 / 替换"},
+    {kHelpKey, "Ctrl+Y", "版本历史（日记模式下）"},
+    {kHelpKey, "Ctrl+E", "文件面板（文件编辑时）"},
+    {kHelpSection, nullptr, "Markdown"},
+    {kHelpKey, "Ctrl+M", "即时开关 Markdown 渲染"},
+    {kHelpKey, "Alt+Z", "折叠 / 展开当前标题（渲染开启时）"},
+    {kHelpKey, "Ctrl+1-6", "把光标所在行设为 1-6 级标题"},
+    {kHelpKey, "Ctrl+T", "下一行插入任务列表"},
+    {kHelpKey, "Ctrl+-", "下一行插入无序列表"},
+    {kHelpKey, "Ctrl+0", "插入有序列表"},
+    {kHelpKey, "Ctrl+L", "把选区文字转为链接，光标移至括号内"},
+    {kHelpKey, "Alt+O", "大纲目录（TOC）"},
+    {kHelpBody, nullptr,
+     "支持标题、列表、任务、引用、分隔线、代码、粗斜体、删除线、高亮与链接；"
+     "所有标记都按同宽替换，光标和选区保持对齐。"},
+    {kHelpBody, nullptr,
+     "列表行回车自动续行：无序列表接同样的圆点，有序列表序号递增；空列表项回车结束列表。"},
+    {kHelpSection, nullptr, "查找与替换"},
+    {kHelpKey, "Enter/Ctrl+Enter", "下一处 / 上一处"},
+    {kHelpKey, "Tab", "切换查找与替换输入框"},
+    {kHelpKey, "Ctrl+R", "替换当前匹配"},
+    {kHelpKey, "Ctrl+A", "全部替换"},
+    {kHelpKey, "Esc", "关闭面板"},
+    {kHelpSection, nullptr, "编辑模式与文字方向"},
+    {kHelpBody, nullptr,
+     "设置→编辑模式：正常 / 打字机（光标行固定在屏幕中央）/ 聚焦（暗化非当前行）/ 打字机聚焦。"},
+    {kHelpBody, nullptr, "设置→文字方向：横排 / 竖排。竖排可另开参考线，样式分实线、虚线、点线。"},
+    {kHelpSection, nullptr, "智能功能"},
+    {kHelpKey, "Ctrl+P", "生成写作提示（日记模式）"},
+    {kHelpKey, "Ctrl+O", "AI 润色；有选区时只润色选区"},
+    {kHelpKey, "Ctrl+W", "问 AI，带上当前选区或正文"},
+    {kHelpKey, "Ctrl+F", "发送到 Flomo"},
+    {kHelpKey, "Alt+W", "模板日记获取天气，填入 {{weather}}"},
+    {kHelpKey, "单按左Alt", "打开快捷菜单；有选区时打开编辑菜单"},
+};
+
+static const HelpLine k_help_ime[] = {
+    {kHelpBody, nullptr,
+     "支持内置拼音、yong、fcitx5+rime、rime 直连四种后端，在设置→输入法切换。"
+     "fcitx5+rime 走常驻的 fcitx5；rime 直连在进程内直接调用 librime；两者的方案、"
+     "模糊音等都由设备上的 rime 配置决定。"},
+    {kHelpSection, nullptr, "开关与切换"},
+    {kHelpKey, "Ctrl+Space", "开关输入法"},
+    {kHelpKey, "Ctrl+Shift", "切换 rime 方案（fcitx5+rime / rime 直连时）"},
+    {kHelpKey, "单按左 Shift", "临时英文模式"},
+    {kHelpKey, "Shift+Space", "全角 / 半角切换"},
+    {kHelpKey, "Ctrl+Shift+F", "简繁切换"},
+    {kHelpSection, nullptr, "候选操作"},
+    {kHelpKey, "1-9", "直接选择对应候选"},
+    {kHelpKey, "空格", "上屏首选"},
+    {kHelpKey, "方向键 / - =", "上 / 下翻页（fcitx5+rime / rime 直连由方案绑定 - 与 =）"},
+    {kHelpKey, "Home / End", "竖排组字时上一页 / 下一页"},
+    {kHelpKey, "Ctrl+D", "删除模式：下次上屏的候选从用户词库删掉"},
+    {kHelpBody, nullptr,
+     "字母选字按键可设为关闭、Tab、左 Ctrl、左 Win、左 Alt、右 Alt、右 Win 或右 Ctrl。"},
+    {kHelpSection, nullptr, "竖排候选条"},
+    {kHelpBody, nullptr,
+     "竖排时候选条贴着光标所在列竖着排；框顶固定不跳，高度按这一页真实的候选数收缩，"
+     "不会再为空格候选白画整页。"},
+    {kHelpKey, "参考线", "设置→竖排参考线，样式可选实线、虚线、点线"},
+    {kHelpSection, nullptr, "设置项"},
+    {kHelpBody, nullptr,
+     "拼音模糊音、联想候选、整句候选、正文词优先、候选高亮和输入法字号都在设置里调整。"},
+};
+
+static const HelpLine k_help_browse[] = {
+    {kHelpBody, nullptr, "主界面按 v 打开过往日记，列表按日期倒序，可以过滤和全文检索。"},
+    {kHelpSection, nullptr, "日记列表"},
+    {kHelpKey, "↑ ↓ / j k", "选择条目"},
+    {kHelpKey, "Enter", "查看"},
+    {kHelpKey, "e", "编辑"},
+    {kHelpKey, "h", "版本历史"},
+    {kHelpKey, "d", "删除（需确认）"},
+    {kHelpKey, "t", "日历日期筛选"},
+    {kHelpKey, "/", "搜索：标题与首行实时过滤，Enter 做全文扫描"},
+    {kHelpKey, "Ctrl+F", "发送到 Flomo"},
+    {kHelpKey, "Esc / q", "返回"},
+    {kHelpSection, nullptr, "查看正文"},
+    {kHelpKey, "↑ ↓ / j k", "滚动一行"},
+    {kHelpKey, "PgUp / PgDn", "翻页"},
+    {kHelpKey, "e", "编辑当前篇"},
+    {kHelpKey, "h", "版本历史"},
+    {kHelpKey, "q / Esc", "返回"},
+    {kHelpSection, nullptr, "版本历史"},
+    {kHelpKey, "↑ ↓ / j k", "选择版本"},
+    {kHelpKey, "Enter", "预览"},
+    {kHelpKey, "r", "恢复此版本（需确认）"},
+    {kHelpKey, "d", "删除此版本（需确认）"},
+    {kHelpKey, "q / Esc", "返回"},
+    {kHelpNote, nullptr, "版本历史需要在设置里开启「历史版本」。"},
+};
+
+static const HelpLine k_help_gtd[] = {
+    {kHelpBody, nullptr, "分层任务管理：任务归属项目，可带优先级、状态、截止日期、情境与标签。"},
+    {kHelpSection, nullptr, "视图"},
+    {kHelpKey, "1-5 / ← →", "切换视图"},
+    {kHelpSection, nullptr, "列表"},
+    {kHelpKey, "↑ ↓", "上下移动"},
+    {kHelpKey, "j / k", "上移 / 下移任务"},
+    {kHelpKey, "h / l", "提升 / 降低层级"},
+    {kHelpKey, "z / Z", "折叠 / 全部折叠展开"},
+    {kHelpKey, "a / i", "添加任务 / 子任务"},
+    {kHelpKey, "r", "重命名"},
+    {kHelpKey, "Enter", "打开详情"},
+    {kHelpKey, "空格", "切换完成状态"},
+    {kHelpKey, "Shift+↑↓", "多选"},
+    {kHelpKey, "d", "删除（多选时批量）"},
+    {kHelpKey, "/", "筛选"},
+    {kHelpKey, "c / t", "情境 / 标签管理"},
+    {kHelpKey, "s", "摘要"},
+    {kHelpKey, "A", "归档管理"},
+    {kHelpKey, "n", "新建项目"},
+    {kHelpKey, "?", "帮助"},
+    {kHelpSection, nullptr, "详情"},
+    {kHelpKey, "↑ ↓", "选择字段"},
+    {kHelpKey, "Enter", "编辑字段"},
+    {kHelpKey, "空格", "切换状态 / 优先级"},
+    {kHelpKey, "s", "摘要"},
+    {kHelpKey, "Ctrl+Enter", "保存备注（编辑备注时）"},
+    {kHelpKey, "Esc", "返回"},
+    {kHelpSection, nullptr, "通用"},
+    {kHelpKey, "Esc / q", "返回 / 取消"},
+};
+
+static const HelpLine k_help_outline[] = {
+    {kHelpBody, nullptr,
+     "以项目为单位组织标题树，可折叠、调整层级、加书签与标签，节点还能关联到文件。"},
+    {kHelpSection, nullptr, "项目列表"},
+    {kHelpKey, "↑ ↓", "选择项目"},
+    {kHelpKey, "Enter", "打开项目"},
+    {kHelpKey, "n", "新建项目"},
+    {kHelpKey, "d", "删除项目"},
+    {kHelpKey, "Esc", "返回主界面"},
+    {kHelpSection, nullptr, "大纲列表"},
+    {kHelpKey, "↑ ↓", "选择标题"},
+    {kHelpKey, "a / i", "添加同级 / 子标题"},
+    {kHelpKey, "r", "重命名"},
+    {kHelpKey, "Enter", "详情面板"},
+    {kHelpKey, "f", "关联文件并编辑"},
+    {kHelpKey, "s", "摘要"},
+    {kHelpKey, "d", "删除"},
+    {kHelpKey, "c", "清除文件关联"},
+    {kHelpKey, "Tab", "切换项目"},
+    {kHelpKey, "/", "筛选标题"},
+    {kHelpKey, "t / b", "标签 / 书签管理"},
+    {kHelpKey, "m", "加 / 去书签"},
+    {kHelpKey, "z / Z", "折叠 / 全部折叠"},
+    {kHelpKey, "j / k", "上 / 下移动"},
+    {kHelpKey, "h / l", "提升 / 降低层级"},
+    {kHelpKey, "Ctrl+E", "导出 Markdown"},
+    {kHelpSection, nullptr, "详情面板"},
+    {kHelpKey, "↑ ↓", "选择字段"},
+    {kHelpKey, "Enter", "编辑字段"},
+    {kHelpKey, "s / f", "摘要 / 关联文件"},
+    {kHelpKey, "Esc", "返回"},
+};
+
+static const HelpLine k_help_inspiration[] = {
+    {kHelpSection, nullptr, "灵感面板"},
+    {kHelpKey, "Alt+I", "打开 / 关闭灵感面板"},
+    {kHelpKey, "a", "添加"},
+    {kHelpKey, "Enter", "编辑"},
+    {kHelpKey, "k", "关键词"},
+    {kHelpKey, "/", "检索"},
+    {kHelpKey, "c", "复制到剪贴板"},
+    {kHelpKey, "d", "删除"},
+    {kHelpKey, "q / Esc", "返回"},
+    {kHelpBody, nullptr, "灵感保存在本地，可随时检索，或复制到编辑器和剪贴板历史。"},
+    {kHelpSection, nullptr, "模板日记"},
+    {kHelpBody, nullptr,
+     "在设置→模板日记选择模板。模板放在 ~/Templates，进入时展开 {{date}}、{{weekday}} "
+     "等占位符。"},
+    {kHelpKey, "m", "主界面打开模板日记"},
+    {kHelpKey, "Alt+W", "获取当前天气（模板含 {{weather}} 时）"},
+    {kHelpNote, nullptr, "天气地区在设置里填写；离线时取不到天气，正文不受影响。"},
+};
+
+static const HelpLine k_help_ai[] = {
+    {kHelpBody, nullptr,
+     "通过 DeepSeek 提供写作提示、润色和问答，需要在设置里填写 Deepseek Key。"},
+    {kHelpSection, nullptr, "打开方式"},
+    {kHelpKey, "a", "主界面全屏聊天"},
+    {kHelpKey, "Ctrl+W", "编辑器内浮窗，带入当前选区或正文"},
+    {kHelpKey, "Ctrl+P", "按个人设置生成写作提示"},
+    {kHelpKey, "Ctrl+O", "润色全文或选区"},
+    {kHelpSection, nullptr, "聊天"},
+    {kHelpKey, "Enter", "发送"},
+    {kHelpKey, "PgUp / PgDn", "滚动对话"},
+    {kHelpKey, "Ctrl+J", "新建会话"},
+    {kHelpKey, "Ctrl+H", "显示 / 隐藏会话列表"},
+    {kHelpKey, "↑ ↓ + Enter", "会话列表中选择并打开"},
+    {kHelpKey, "d / n", "会话列表中删除 / 新建"},
+    {kHelpKey, "Tab", "切换列表与输入焦点"},
+    {kHelpKey, "Ctrl+L", "清空当前会话"},
+    {kHelpKey, "Esc", "关闭"},
+    {kHelpBody, nullptr, "回答按 Markdown 渲染，问题与回答用不同的主题色区分；会话保存在内存里。"},
+    {kHelpSection, nullptr, "润色浮窗"},
+    {kHelpKey, "Enter", "应用润色结果"},
+    {kHelpKey, "R", "修改指令后重新润色"},
+    {kHelpKey, "Esc", "取消"},
+};
+
+static const HelpLine k_help_flomo[] = {
+    {kHelpSection, nullptr, "浮墨笔记"},
+    {kHelpBody, nullptr, "在设置里填写 Flomo 邮箱和密码并生成 Token 后，可在编辑器里按 Ctrl+F 发送当前内容。"},
+    {kHelpSection, nullptr, "文件管理"},
+    {kHelpKey, "Ctrl+E", "文件编辑时打开文件面板"},
+    {kHelpKey, "a / d / r", "新建 / 删除 / 改名"},
+    {kHelpKey, "Enter", "编辑所选文件"},
+    {kHelpBody, nullptr, "设置→文件管理可启动浏览器访问的网页文件管理器，并可设置访问密码。"},
+};
+
+static const HelpLine k_help_sync[] = {
+    {kHelpSection, nullptr, "WebDAV 同步"},
+    {kHelpBody, nullptr, "主界面按 w 打开同步页；先填写 WebDAV URL、用户名、密码和远程目录。"},
+    {kHelpKey, "Enter", "开始同步"},
+    {kHelpBody, nullptr, "同步会把保存位置下的日记上传到远端目录；冲突以本地为准，操作前先确认内容。"},
+    {kHelpSection, nullptr, "设置"},
+    {kHelpKey, "↑ ↓", "选择设置项"},
+    {kHelpKey, "Enter", "进入 / 切换选项"},
+    {kHelpKey, "Esc", "返回"},
+    {kHelpBody, nullptr,
+     "外观：主题（10 套配色）、界面字号、文字编辑字号、输入法字号、正文字体和粗 / 斜体字体。"},
+    {kHelpBody, nullptr,
+     "写作：工作模式、主页视图、保存位置、模板日记、天气地区、Markdown 渲染、首行缩进、行距、"
+     "历史版本、自动保存、恢复草稿、文字方向、编辑模式。"},
+    {kHelpBody, nullptr,
+     "账号：WebDAV、Deepseek Key、润色提示词、Flomo 邮箱 / 密码 / Token、个人经历与爱好。"},
+    {kHelpBody, nullptr,
+     "设备：背光亮度、WiFi 开关与管理、输入法与模糊音、词库管理、文件管理密码、重新加载。"},
+    {kHelpSection, nullptr, "主题"},
+    {kHelpBody, nullptr,
+     "界面和 Markdown 渲染都跟随主题：黑底白字、白底黑字、高对比、纸质 Sepia、"
+     "Solarized 暗 / 亮、Gruvbox 暗 / 亮、Nord、Dracula。"},
+    {kHelpSection, nullptr, "WiFi"},
+    {kHelpKey, "Tab", "扫描网络 / 已保存网络"},
+    {kHelpKey, "r", "刷新"},
+    {kHelpKey, "Enter", "连接 / 选择"},
+    {kHelpKey, "d", "删除已保存网络"},
+    {kHelpKey, "x", "断开"},
+    {kHelpKey, "c", "重连"},
+};
+
+static const HelpLine k_help_shortcuts[] = {
+    {kHelpSection, nullptr, "全局"},
+    {kHelpKey, "Ctrl+?", "帮助（本页）"},
+    {kHelpKey, "Ctrl+Q", "退出程序"},
+    {kHelpKey, "Alt+I", "灵感面板"},
+    {kHelpKey, "Alt+V", "剪贴板历史"},
+    {kHelpKey, "F1-F10", "快捷编辑模式下切换文件"},
+    {kHelpKey, "F11", "打开 WiFi 电源快捷开关"},
+    {kHelpKey, "Esc / q", "返回上一级"},
+    {kHelpSection, nullptr, "编辑器"},
+    {kHelpKey, "Ctrl+S", "保存"},
+    {kHelpKey, "Ctrl+Z/R", "撤销 / 重做"},
+    {kHelpKey, "Ctrl+A/C/X/V", "全选 / 复制 / 剪切 / 粘贴"},
+    {kHelpKey, "Ctrl+/", "查找替换"},
+    {kHelpKey, "Alt+Z", "折叠 / 展开标题"},
+    {kHelpKey, "Ctrl+1-6", "当前行设为 1-6 级标题"},
+    {kHelpKey, "Ctrl+T/-/0", "任务列表 / 无序列表 / 有序列表"},
+    {kHelpKey, "Ctrl+B/I/U/H", "选中文字加粗 / 斜体 / 下划线 / 高亮"},
+    {kHelpKey, "Ctrl+@/^/L", "代码化 / 删除线 / 链接"},
+    {kHelpKey, "Ctrl+M", "Markdown 渲染开关"},
+    {kHelpKey, "Alt+O", "大纲目录"},
+    {kHelpKey, "Ctrl+E", "文件面板"},
+    {kHelpKey, "Ctrl+Y", "版本历史"},
+    {kHelpKey, "Ctrl+O/W", "AI 润色 / 问 AI"},
+    {kHelpKey, "Ctrl+F", "发送到 Flomo"},
+    {kHelpKey, "Ctrl+P", "生成写作提示"},
+    {kHelpKey, "Alt+W", "获取天气"},
+    {kHelpKey, "单按左Alt", "快捷菜单（有选区时为编辑菜单）"},
+    {kHelpSection, nullptr, "输入法"},
+    {kHelpKey, "Ctrl+Space", "开关输入法"},
+    {kHelpKey, "Ctrl+Shift", "切换 rime 方案"},
+    {kHelpKey, "Shift+Space", "全角 / 半角"},
+    {kHelpKey, "Ctrl+Shift+F", "简繁切换"},
+    {kHelpKey, "单按左 Shift", "临时英文"},
+    {kHelpKey, "1-9 / 空格", "选候选 / 首选上屏"},
+    {kHelpKey, "- = / Home End", "翻页"},
+    {kHelpKey, "Ctrl+D", "从用户词库删除候选"},
+};
+
+#define HELP_CHAPTER(title, arr) {title, arr, (int)(sizeof(arr) / sizeof((arr)[0]))}
+static const HelpChapter k_help_chapters[] = {
+    HELP_CHAPTER("开始使用", k_help_start),
+    HELP_CHAPTER("主界面", k_help_main),
+    HELP_CHAPTER("编辑器", k_help_editor),
+    HELP_CHAPTER("输入法", k_help_ime),
+    HELP_CHAPTER("浏览与历史", k_help_browse),
+    HELP_CHAPTER("写作计划", k_help_gtd),
+    HELP_CHAPTER("大纲写作", k_help_outline),
+    HELP_CHAPTER("灵感与模板", k_help_inspiration),
+    HELP_CHAPTER("AI 助手", k_help_ai),
+    HELP_CHAPTER("浮墨与文件管理", k_help_flomo),
+    HELP_CHAPTER("同步与设置", k_help_sync),
+    HELP_CHAPTER("快捷键总表", k_help_shortcuts),
+};
+#undef HELP_CHAPTER
+
+static int g_help_chapter = 0;
+static int g_help_scroll = 0;   // 正文滚动量(像素)
+static int g_help_top = 0;      // 章节列表的窗口起点
+
+static const lv_font_t *help_font() { return g_ui_font ? g_ui_font : LV_FONT_DEFAULT; }
+static int help_header_bottom() { return ui_px(8) + ui_line_h() + ui_px(8); }
+static int help_view_top() { return help_header_bottom() + ui_px(10); }
+static int help_sb_w() { return ui_px(168) + ui_line_h() * 2; }   // 留够 5 个汉字加序号
+static int help_content_x() { return help_sb_w() + ui_px(22); }
+static int help_content_w() { return screen_w() - help_content_x() - ui_px(20); }
+static int help_key_col() { return ui_px(210); }   // 放得下 Ctrl+PageDown 不裁字
+static int help_entries_top() { return help_view_top() + ui_line_h() + ui_px(16); }
+static int help_entries_bottom() { return screen_h() - ui_px(10); }   // 没有底部状态栏,直到底边
+
+// 每条的高度按实际文字折行量算,字号调大后滚动范围仍然对得上。
+static int help_entry_h(const HelpLine &ln, int text_w) {
+    int lh = ui_line_h();
+    if(ln.kind == kHelpSection) return lh + ui_px(14);
+    if(ln.kind == kHelpBlank) return ui_px(6);
+    lv_point_t sz {};
+    // 量宽留一点余量:正好卡在行宽边上的折行,label 实际排版会比这里多拆一行,
+    // 超出的那行会压到下一个条目上。
+    int w = text_w - ui_px(8);
+    if(ln.kind == kHelpKey) w = text_w - help_key_col() - ui_px(8);
+    if(w < ui_px(40)) w = ui_px(40);
+    lv_text_get_size(&sz, ln.text ? ln.text : "", help_font(), 0, 0, w, LV_TEXT_FLAG_NONE);
+    int h = sz.y > 0 ? sz.y : lh;
+    if(ln.kind == kHelpKey) {
+        // 组合键名字比键位列宽时折行,不能裁掉左边;行高按左右两列较高的一边算。
+        int kw = help_key_col() - ui_px(10) - ui_px(8);
+        if(kw < ui_px(40)) kw = ui_px(40);
+        lv_point_t ksz {};
+        lv_text_get_size(&ksz, ln.key ? ln.key : "", help_font(), 0, 0, kw, LV_TEXT_FLAG_NONE);
+        int kh = ksz.y > 0 ? ksz.y : lh;
+        if(kh > h) h = kh;
+    }
+    return h + (ln.kind == kHelpNote ? ui_px(4) : ui_px(8));
+}
+
 static void render_help() {
     clear_root();
-    static const char *help[] = {
-        "主界面: p提示写作 f自由写作 m模板日记 v查看 w同步WebDAV t写作计划 o大纲 a问ai s设置 Ctrl+Q退出",
-        "通用: hjkl/方向键移动 Enter确认 Esc/q返回 Ctrl+I灵感",
-        "编辑: Ctrl+S保存 Ctrl+Q退出 Ctrl+A全选 Ctrl+C复制 Ctrl+X剪切 Ctrl+V粘贴 Alt+V历史",
-        "编辑: Ctrl+Z撤销 Ctrl+R重做 Ctrl+Y历史 Ctrl+/查找替换 Ctrl+?帮助 单按左Alt快捷菜单",
-        "查找: Enter下一处 Ctrl+Enter上一处 Tab切查找/替换 Ctrl+R替换 Ctrl+A全部替换 Esc关闭",
-        "编辑: Ctrl+P生成提示(仅日记模式) Ctrl+O润色(有选区只润色选区) Ctrl+W问AI Ctrl+F发送Flomo",
-        "模板日记: Alt+W获取天气填入{{weather}}；联网时会自动获取",
-        "问AI: Enter发送 Ctrl+J新会话 Ctrl+H会话列表(↑↓选 Enter进入 d删 n新建 Tab切焦点) Ctrl+L清空 Esc关闭",
-        "润色: Shift+方向键/Ctrl+A选文本 Enter应用 R改指令重润色 Esc取消",
-        "编辑: Ctrl+T折叠/展开标题(Markdown渲染开启时) Ctrl+M开关渲染 Alt+O大纲目录",
-        "快捷编辑: F1-F10切换文件 Ctrl+n/p下/上一个 Esc保存并回设置",
-        "文件编辑: Ctrl+E文件面板 a新建 d删除 r改名 Enter编辑",
-        "输入法: Ctrl+Space开关 候选数字直选 空格首选 方向键/无变换/变换/标点翻页",
-        "浏览: t日历筛选 /搜索(Enter全文) Enter查看 e编辑 h历史 d删除 Ctrl+F发送Flomo",
-        "写作计划: 1-5/←→切换视图 a加任务 i子任务 Enter详情 空格切状态 d删除 r重命名",
-        "写作计划: j/k上移下移 h/l提降层级 z/Z折叠 /筛选 c/t情境标签 s摘要 A归档 E导出 n新项目 ?帮助",
-        "大纲: 项目列表a新建 Enter打开；项目内a同级 i子级 Enter状态 d删除 ,/.调整层级",
-        "WiFi: Tab扫描/已保存 r刷新 Enter连接/选择 d删保存 x断开 c重连",
-        "灵感: Ctrl+I进入 a添加 Enter编辑 k关键词 /检索 c复制 d删除 q返回",
-        "词库: 设置→词库管理 a添加 d删除 /检索 Space多选 Tab切换词库",
-        "设置: 主题/字号/字体/保存位置/模板日记/天气地区/WebDAV/输入法/WiFi/Markdown",
-        "Linux版: 蓝牙/语音识别按要求移除，无声卡故打字音移除；TTF/OTF从~/.fonts加载。",
-        "UTF-8: LVGL文本和文件均为UTF-8。",
-    };
-    label(g_root, "快捷键帮助", 8, 8, 1008, 32);
-    // 帮助正文放一个纵向可滚动容器:整段用单个多行 label 自动折行,行距由字体行高
-    // 决定 —— 字号调大或某行太长折成多行时都不会和下一条挤在一起;内容超高时还能滚动。
-    const int top = ui_px(48);
-    const int bottom = chrome_bottom();
-    const int view_w = screen_w() - 32;
-    g_help_list = lv_obj_create(g_root);
-    lv_obj_remove_style_all(g_help_list);
-    lv_obj_set_pos(g_help_list, 16, top);
-    lv_obj_set_size(g_help_list, view_w, bottom > top ? bottom - top : ui_line_h());
-    lv_obj_set_style_bg_opa(g_help_list, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(g_help_list, 0, 0);
-    lv_obj_set_style_pad_all(g_help_list, 0, 0);
-    lv_obj_add_flag(g_help_list, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_scroll_dir(g_help_list, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(g_help_list, LV_SCROLLBAR_MODE_AUTO);
+    const int nchap = (int)(sizeof(k_help_chapters) / sizeof(k_help_chapters[0]));
+    if(g_help_chapter < 0) g_help_chapter = 0;
+    if(g_help_chapter >= nchap) g_help_chapter = nchap - 1;
+    const int lh = ui_line_h();
+    const int cx = help_content_x();
+    const int text_w = help_content_w();
 
-    std::string all;
-    for(size_t i = 0; i < sizeof(help) / sizeof(help[0]); ++i) {
-        if(!all.empty()) all += "\n";
-        all += help[i];
+    // 顶栏:左侧标题(强调色方块 + 标题色文字),右侧操作提示
+    lv_obj_t *bar = box_raw(g_root, ui_px(22), help_header_bottom() - ui_px(22), ui_px(4), lh - ui_px(8));
+    lv_obj_set_style_bg_color(bar, g_theme.accent, 0);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(bar, 0, 0);
+    lv_obj_set_style_pad_all(bar, 0, 0);
+    lv_obj_t *t = label_raw(g_root, "使用说明", ui_px(34), ui_px(8), LV_SIZE_CONTENT, lh + ui_px(6));
+    lv_obj_set_style_text_color(t, g_theme.heading, 0);
+    lv_obj_t *hint =
+        label_raw(g_root, "←→ 章节   ↑↓ 滚动   PgUp/PgDn 翻页   ? / Esc 退出", 0, ui_px(10),
+                  screen_w() - ui_px(22), lh + ui_px(4));
+    lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_style_text_color(hint, g_theme.muted, 0);
+    lv_obj_t *hsep = box_raw(g_root, 0, help_header_bottom(), screen_w(), 1);
+    lv_obj_set_style_bg_color(hsep, g_theme.muted, 0);
+    lv_obj_set_style_bg_opa(hsep, LV_OPA_50, 0);
+    lv_obj_set_style_border_width(hsep, 0, 0);
+    lv_obj_set_style_pad_all(hsep, 0, 0);
+
+    // 左栏:章节列表,选中项反白
+    const int row_h = lh + ui_px(8);
+    int sb_top = help_view_top();
+    int vis = (help_entries_bottom() - sb_top) / row_h;
+    if(vis < 1) vis = 1;
+    if(g_help_chapter < g_help_top) g_help_top = g_help_chapter;
+    if(g_help_chapter >= g_help_top + vis) g_help_top = g_help_chapter - vis + 1;
+    if(g_help_top > nchap - vis) g_help_top = nchap - vis;
+    if(g_help_top < 0) g_help_top = 0;
+    for(int i = g_help_top; i < nchap && i < g_help_top + vis; ++i) {
+        int y = sb_top + (i - g_help_top) * row_h;
+        // 序号和标题分两个标签:一个标签里换行会把「灵感与模板」拆成两行。
+        const bool sel = i == g_help_chapter;
+        std::string num = std::to_string(i + 1);
+        int tx = ui_px(14);
+        if(sel) {
+            lv_obj_t *b = box_raw(g_root, ui_px(8), y + ui_px(2), help_sb_w() - ui_px(16),
+                                  row_h - ui_px(6), true);
+            lv_obj_set_style_pad_all(b, 0, 0);
+            tx = ui_px(10);
+        }
+        lv_obj_t *nl = label_raw(g_root, num, ui_px(8) + tx, y + ui_px(3), ui_px(30), row_h);
+        lv_label_set_long_mode(nl, LV_LABEL_LONG_CLIP);
+        lv_obj_set_style_text_align(nl, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_set_style_text_color(nl, sel ? g_theme.bg : g_theme.muted, 0);
+        lv_obj_t *l = label_raw(g_root, k_help_chapters[i].title, ui_px(8) + tx + ui_px(40),
+                                y + ui_px(3), help_sb_w() - tx - ui_px(62), row_h);
+        lv_label_set_long_mode(l, LV_LABEL_LONG_CLIP);
+        lv_obj_set_style_text_color(l, sel ? g_theme.bg : g_theme.fg, 0);
     }
-    lv_obj_t *lbl = lv_label_create(g_help_list);
-    lv_label_set_text(lbl, all.c_str());
-    lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(lbl, view_w);
-    lv_obj_set_style_text_color(lbl, g_theme.fg, 0);
-    lv_obj_set_style_text_font(lbl, g_ui_font ? g_ui_font : LV_FONT_DEFAULT, 0);
-    lv_obj_remove_flag(lbl, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *vsep = box_raw(g_root, help_sb_w(), sb_top, 1, help_entries_bottom() - sb_top);
+    lv_obj_set_style_bg_color(vsep, g_theme.muted, 0);
+    lv_obj_set_style_bg_opa(vsep, LV_OPA_50, 0);
+    lv_obj_set_style_border_width(vsep, 0, 0);
+    lv_obj_set_style_pad_all(vsep, 0, 0);
 
-    // 方向键滚动改的是 g_help_scroll;每次重画都重建容器,这里重新套用并按内容夹紧。
-    lv_obj_update_layout(g_help_list);
-    const int max_scroll = lv_obj_get_scroll_bottom(g_help_list);
-    if(g_help_scroll > max_scroll) g_help_scroll = max_scroll;
+    // 右栏:章节标题固定,条目按滚动量绘制
+    const HelpChapter &ch = k_help_chapters[g_help_chapter];
+    lv_obj_t *ct = label_raw(g_root, ch.title, cx, help_view_top(), text_w, lh + ui_px(6));
+    lv_obj_set_style_text_color(ct, g_theme.heading, 0);
+    lv_obj_t *cnt = label_raw(g_root, "第 " + std::to_string(g_help_chapter + 1) + " / " +
+                                             std::to_string(nchap) + " 章",
+                              cx, help_view_top(), text_w, lh + ui_px(6));
+    lv_obj_set_style_text_align(cnt, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_style_text_color(cnt, g_theme.muted, 0);
+    lv_obj_t *ul = box_raw(g_root, cx, help_view_top() + lh + ui_px(6), ui_px(56), 2);
+    lv_obj_set_style_bg_color(ul, g_theme.accent, 0);
+    lv_obj_set_style_bg_opa(ul, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(ul, 0, 0);
+    lv_obj_set_style_pad_all(ul, 0, 0);
+
+    const int top = help_entries_top();
+    const int bottom = help_entries_bottom();
+    const int view_h = bottom - top;
+    int total = 0;
+    for(int i = 0; i < ch.count; ++i) total += help_entry_h(ch.lines[i], text_w);
+    if(g_help_scroll > total - view_h) g_help_scroll = total - view_h;
     if(g_help_scroll < 0) g_help_scroll = 0;
-    lv_obj_scroll_to_y(g_help_list, g_help_scroll, LV_ANIM_OFF);
-    draw_status_bar("帮助");
+
+    // 正文放进裁剪容器:滚动到一半的条目只露出视窗内的部分,不会画到上方
+    // 标题栏和章节标题上。容器本身透明、无边框、无滚动条。
+    lv_obj_t *pane = lv_obj_create(g_root);
+    lv_obj_set_pos(pane, cx, top);
+    lv_obj_set_size(pane, text_w, view_h);
+    lv_obj_set_style_bg_opa(pane, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(pane, 0, 0);
+    lv_obj_set_style_radius(pane, 0, 0);
+    lv_obj_set_style_pad_all(pane, 0, 0);
+    lv_obj_remove_flag(pane, LV_OBJ_FLAG_SCROLLABLE);
+
+    int y = -g_help_scroll;
+    for(int i = 0; i < ch.count; ++i) {
+        const HelpLine &ln = ch.lines[i];
+        int h = help_entry_h(ln, text_w);
+        if(y + h > 0 && y < view_h) {
+            if(ln.kind == kHelpSection) {
+                lv_obj_t *mk = box_raw(pane, 0, y + ui_px(6), ui_px(4), lh - ui_px(12));
+                lv_obj_set_style_bg_color(mk, g_theme.accent, 0);
+                lv_obj_set_style_bg_opa(mk, LV_OPA_COVER, 0);
+                lv_obj_set_style_border_width(mk, 0, 0);
+                lv_obj_set_style_pad_all(mk, 0, 0);
+                lv_obj_t *s = label_raw(pane, ln.text, ui_px(12), y, text_w - ui_px(12),
+                                        lh + ui_px(6));
+                lv_obj_set_style_text_color(s, g_theme.heading, 0);
+            } else if(ln.kind == kHelpKey) {
+                lv_obj_t *k =
+                    label_raw(pane, ln.key ? ln.key : "", 0, y, help_key_col() - ui_px(10),
+                              h - ui_px(4));
+                lv_label_set_long_mode(k, LV_LABEL_LONG_WRAP);
+                lv_obj_set_style_text_align(k, LV_TEXT_ALIGN_RIGHT, 0);
+                lv_obj_set_style_text_color(k, g_theme.accent, 0);
+                lv_obj_t *d = label_raw(pane, ln.text ? ln.text : "", help_key_col(), y,
+                                        text_w - help_key_col(), h - ui_px(4));
+                lv_obj_set_style_text_color(d, g_theme.fg, 0);
+            } else if(ln.kind == kHelpNote) {
+                lv_obj_t *n = label_raw(pane, ln.text ? ln.text : "", 0, y, text_w, h - ui_px(2));
+                lv_obj_set_style_text_color(n, g_theme.muted, 0);
+            } else if(ln.kind == kHelpBody) {
+                label_raw(pane, ln.text ? ln.text : "", 0, y, text_w, h - ui_px(4));
+            }
+        }
+        y += h;
+    }
 }
 
 static void render() {
@@ -5556,6 +6427,42 @@ static void render() {
     // 免得底层 clear_root() 把它们抹掉。
     if(g_clip_menu.active) draw_clip_menu();
     if(g_sc_active) draw_shortcut_menu();
+}
+
+static void handle_help(int key) {
+    const int nchap = (int)(sizeof(k_help_chapters) / sizeof(k_help_chapters[0]));
+    const int lh = ui_line_h();
+    int page = help_entries_bottom() - help_entries_top() - lh;
+    if(page < lh) page = lh;
+    bool redraw = true;
+    if(key == 27 || key == 'q' || key == 'Q' || key == KEY_HELP) {
+        goto_screen(g_prev_screen);
+        return;
+    } else if(key == KEY_LEFT || key == 'h') {
+        g_help_chapter = (g_help_chapter + nchap - 1) % nchap;
+        g_help_scroll = 0;
+    } else if(key == KEY_RIGHT || key == 'l') {
+        g_help_chapter = (g_help_chapter + 1) % nchap;
+        g_help_scroll = 0;
+    } else if(key == KEY_UP || key == 'k') {
+        g_help_scroll -= lh;
+    } else if(key == KEY_DOWN || key == 'j') {
+        g_help_scroll += lh;
+    } else if(key == KEY_PAGE_UP) {
+        g_help_scroll -= page;
+    } else if(key == KEY_PAGE_DOWN) {
+        g_help_scroll += page;
+    } else if(key == KEY_HOME) {
+        g_help_scroll = 0;
+    } else if(key == KEY_END) {
+        g_help_scroll = 1 << 30;   // 渲染时按正文总高度夹紧
+    } else if(key >= '1' && key <= '9' && key - '1' < nchap) {
+        g_help_chapter = key - '1';
+        g_help_scroll = 0;
+    } else {
+        redraw = false;
+    }
+    if(redraw) render();
 }
 
 static void goto_screen(Screen s) {
@@ -5626,8 +6533,12 @@ static void goto_screen(Screen s) {
         g_ol.scroll = 0;
     }
     if(s == Screen::Sync) {
-        g_sync_message.clear();
+        g_sync_message = g_sync_op.busy.load() ? "同步中..." : std::string();
         g_sync_done = false;
+    }
+    if(s == Screen::Wifi) {
+        g_wifi_status_cache = WifiStatus{};
+        wifi_refresh_start(g_wifi_saved_mode);
     }
     if(s == Screen::Inspiration) {
         g_inspiration_mode = InspirationMode::List;
@@ -6288,8 +7199,20 @@ static void handle_settings(int key) {
         if(moved && g_setting_pick_key == "backlight" && total > 0)
             backlight_set_percent(atoi(g_setting_pick_opts[g_setting_pick_sel].first.c_str()));
         if((key == '\n' || key == '\r' || key == KEY_RIGHT) && total > 0) {
+            const bool wifi_power = g_setting_pick_key == "wifi_power";
+            if(wifi_power) {
+                const bool want = g_setting_pick_opts[g_setting_pick_sel].first == "1";
+                g_settings.set("wifi_power", want ? "1" : "0");
+                g_setting_pick_active = false;
+                const bool started = wifi_power_start(want);
+                render();
+                set_status(started ? (want ? "正在开启 WiFi..." : "正在关闭 WiFi...") : "WiFi 电源切换中，请稍候");
+                return;
+            }
             setting_apply(g_setting_pick_key, g_setting_pick_opts[g_setting_pick_sel].first);
             g_setting_pick_active = false;
+            render();
+            return;
         }
         render();
         return;
@@ -7910,16 +8833,78 @@ static void handle_outline(int key) {
     }
 }
 
+static void sync_start() {
+    async_op_start(g_sync_op, [](bool &ok, std::string &value, std::string &error) {
+        WebdavSyncResult r = webdav_sync_journal();
+        ok = r.success;
+        if(ok) value = r.message;
+        else error = r.message.empty() ? "同步失败" : r.message;
+    });
+}
+
+static void sync_poll() {
+    bool ok = false;
+    std::string value, error;
+    if(!async_op_take(g_sync_op, ok, value, error)) return;
+    if(g_screen != Screen::Sync) return;
+    g_sync_done = true;
+    g_sync_message = std::string(ok ? "同步成功: " : "同步失败: ") + (ok ? value : error);
+    render();
+}
+
+static void wifi_poll() {
+    if(g_wifi_task_ready.load(std::memory_order_acquire)) {
+        WifiAsyncResult r;
+        {
+            std::lock_guard<std::mutex> lk(g_wifi_task_mutex);
+            r = std::move(g_wifi_task_result);
+            g_wifi_task_result = WifiAsyncResult{};
+        }
+        g_wifi_task_ready.store(false, std::memory_order_relaxed);
+        g_wifi_task_hint.clear();
+        if(r.has_snapshot) {
+            if(!r.powered) g_wifi_status_cache = WifiStatus{};
+            else if(r.has_status) g_wifi_status_cache = r.status;
+        }
+        if(r.has_scan) g_wifi_entries = std::move(r.scan);
+        if(r.has_saved) g_wifi_saved_entries = std::move(r.saved);
+        if(g_screen == Screen::Wifi) {
+            render();
+            std::string msg = r.ok ? r.message : (r.error.empty() ? r.message : r.error);
+            if(!msg.empty()) set_status(msg);
+        }
+    }
+    bool ok = false;
+    std::string value, error;
+    if(async_op_take(g_wifi_power_op, ok, value, error)) {
+        if(ok) g_settings.set("wifi_power", g_wifi_power_want_on ? "1" : "0");
+        if(ok && g_screen == Screen::Wifi) {
+            g_wifi_status_cache = WifiStatus{};
+            g_wifi_entries.clear();
+            g_wifi_saved_entries.clear();
+            wifi_refresh_start(g_wifi_saved_mode);
+        }
+        if(g_screen == Screen::Settings || g_screen == Screen::Wifi) render();
+        std::string msg = ok ? value : (error.empty() ? std::string("WiFi 电源切换失败") : error);
+        if(msg.empty())
+            msg = ok ? (g_wifi_power_want_on ? std::string("WiFi 已开启") : std::string("WiFi 已关闭"))
+                     : std::string("WiFi 电源切换失败");
+        set_status(msg);
+    }
+}
+
 static void handle_sync(int key) {
     if(key == 'q' || key == 27) { goto_screen(Screen::Main); return; }
     if(key == '\n' || key == '\r') {
-        g_sync_message = "同步中...";
+        if(g_sync_op.busy.load()) {
+            g_sync_done = false;
+            g_sync_message = "同步中...";
+            render();
+            return;
+        }
         g_sync_done = false;
-        render();
-        lv_timer_handler();
-        WebdavSyncResult r = webdav_sync_journal();
-        g_sync_done = true;
-        g_sync_message = std::string(r.success ? "同步成功: " : "同步失败: ") + r.message;
+        g_sync_message = "同步中...";
+        sync_start();
         render();
         return;
     }
@@ -7929,36 +8914,71 @@ static void handle_sync(int key) {
 static void handle_wifi(int key) {
     if(key == 'q' || key == 27) { goto_screen(Screen::Settings); return; }
     if(key == '\t') {
+        if(g_wifi_task_busy.load() || g_wifi_task_ready.load()) {
+            set_status("操作进行中，请稍候");
+            return;
+        }
         g_wifi_saved_mode = !g_wifi_saved_mode;
         g_wifi_entries.clear();
         g_wifi_saved_entries.clear();
+        if(g_wifi.powered()) wifi_refresh_start(g_wifi_saved_mode);
         render();
         return;
     }
     if(key == 'r' || key == 'R') {
-        if(g_wifi_saved_mode) g_wifi_saved_entries = g_wifi.list_networks();
-        else g_wifi_entries = g_wifi.scan();
-        render();
+        if(!wifi_refresh_start(g_wifi_saved_mode)) {
+            render();
+            set_status("操作进行中，请稍候");
+        } else {
+            render();
+        }
         return;
     }
-    if(key == 'x' || key == 'X') { std::string m; g_wifi.disconnect(m); render(); return; }
-    if(key == 'c' || key == 'C') { std::string m; g_wifi.reconnect(m); render(); return; }
+    if(key == 'x' || key == 'X') {
+        if(wifi_action_start([](std::string &m) { return g_wifi.disconnect(m); }, false, false)) {
+            render();
+            set_status("正在断开 WiFi...");
+        } else {
+            render();
+            set_status("操作进行中，请稍候");
+        }
+        return;
+    }
+    if(key == 'c' || key == 'C') {
+        if(wifi_action_start([](std::string &m) { return g_wifi.reconnect(m); }, false, false)) {
+            render();
+            set_status("正在请求重连...");
+        } else {
+            render();
+            set_status("操作进行中，请稍候");
+        }
+        return;
+    }
     if(g_wifi_saved_mode) {
         if(key == KEY_DOWN || key == 'j') g_wifi_saved_sel++;
         if(key == KEY_UP || key == 'k') g_wifi_saved_sel--;
         if(g_wifi_saved_sel < 0) g_wifi_saved_sel = 0;
         if(g_wifi_saved_sel >= (int)g_wifi_saved_entries.size()) g_wifi_saved_sel = (int)g_wifi_saved_entries.size() - 1;
         if((key == '\n' || key == '\r') && !g_wifi_saved_entries.empty()) {
-            std::string m;
-            g_wifi.select_network(g_wifi_saved_entries[g_wifi_saved_sel].id, m);
-            render();
+            std::string id = g_wifi_saved_entries[g_wifi_saved_sel].id;
+            if(wifi_action_start([id](std::string &m) { return g_wifi.select_network(id, m); }, true, false)) {
+                render();
+                set_status("正在选择网络...");
+            } else {
+                render();
+                set_status("操作进行中，请稍候");
+            }
             return;
         }
         if((key == 'd' || key == 'D') && !g_wifi_saved_entries.empty()) {
-            std::string m;
-            g_wifi.remove_network(g_wifi_saved_entries[g_wifi_saved_sel].id, m);
-            g_wifi_saved_entries = g_wifi.list_networks();
-            render();
+            std::string id = g_wifi_saved_entries[g_wifi_saved_sel].id;
+            if(wifi_action_start([id](std::string &m) { return g_wifi.remove_network(id, m); }, true, false)) {
+                render();
+                set_status("正在移除网络...");
+            } else {
+                render();
+                set_status("操作进行中，请稍候");
+            }
             return;
         }
         render();
@@ -7969,10 +8989,15 @@ static void handle_wifi(int key) {
     if(g_wifi_sel < 0) g_wifi_sel = 0;
     if(g_wifi_sel >= (int)g_wifi_entries.size()) g_wifi_sel = (int)g_wifi_entries.size() - 1;
     if((key == '\n' || key == '\r') && !g_wifi_entries.empty()) {
-        std::string m;
-        g_wifi.connect_psk(g_wifi_entries[g_wifi_sel].ssid, g_wifi_password ? lv_textarea_get_text(g_wifi_password) : "", m);
-        g_wifi_saved_entries.clear();
-        render();
+        std::string ssid = g_wifi_entries[g_wifi_sel].ssid;
+        std::string password = g_wifi_password ? lv_textarea_get_text(g_wifi_password) : "";
+        if(wifi_action_start([ssid, password](std::string &m) { return g_wifi.connect_psk(ssid, password, m); }, true, false)) {
+            render();
+            set_status("正在连接 " + ssid + "...");
+        } else {
+            render();
+            set_status("操作进行中，请稍候");
+        }
         return;
     }
     render();
@@ -8277,8 +9302,12 @@ static bool editor_redo() {
 // "Markdown渲染"关掉时根本不创建这一层,编辑器就是原来的纯文本样子。
 // ---------------------------------------------------------------------------
 
-// 标题颜色单独给一套,主题里的 accent 在黑白主题下和正文同色,分不出来。
-static lv_color_t md_heading_color() { return g_theme.heading; }
+// 标题按级别分三档配色,主题里的 accent 在黑白主题下和正文同色,分不出来。
+static lv_color_t md_heading_color_for(int level) {
+    if(level <= 2) return g_theme.heading;
+    if(level <= 4) return g_theme.heading2;
+    return g_theme.heading3;
+}
 
 // 行内样式 → 实际字体。faux_bold 表示这一片要靠"再描一遍、偏移 1px"补粗:
 // FreeType 位图模式不支持 FT_Outline_Embolden,伪粗体只能自己画两遍;伪斜体则免费
@@ -8401,14 +9430,17 @@ static void editor_md_draw_deco(lv_event_t *e) {
     lv_draw_rect_dsc_init(&dsc);
     dsc.radius = 0;
     dsc.border_width = 0;
-    dsc.bg_color = g_theme.fg;
     dsc.bg_opa = LV_OPA_COVER;
-    for(const std::vector<lv_area_t> *tbl : {&g_md_box_rects, &g_md_dot_rects, &g_md_wave_rects}) {
-        for(const lv_area_t &a : *tbl) {
+    auto draw_tbl = [&](const std::vector<lv_area_t> &tbl, lv_color_t color) {
+        dsc.bg_color = color;
+        for(const lv_area_t &a : tbl) {
             lv_area_t r{a.x1 + org.x1, a.y1 + org.y1, a.x2 + org.x1, a.y2 + org.y1};
             lv_draw_rect(layer, &dsc, &r);
         }
-    }
+    };
+    draw_tbl(g_md_box_rects, g_theme.code_bg);
+    draw_tbl(g_md_dot_rects, g_theme.deco);
+    draw_tbl(g_md_wave_rects, g_theme.deco);
     if(g_md_sel_rects.empty()) return;
     dsc.bg_color = g_theme.accent;
     dsc.bg_opa = LV_OPA_50;
@@ -8554,7 +9586,7 @@ static void focus_dim_update(bool caret_visible, lv_area_t caret, const lv_area_
         }
         lv_obj_set_pos(o, vp.x1, y1);
         lv_obj_set_size(o, vp.x2 - vp.x1 + 1, y2 - y1 + 1);
-        lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+        obj_show(o);
     }
 }
 
@@ -8708,7 +9740,7 @@ static void editor_md_refresh() {
 
         if(d.rule) {
             lv_obj_t *o = md_rule_in(g_md_rules, g_md_content, rbi++);
-            lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+            obj_show(o);
             lv_obj_set_pos(o, 0, y + letter_h / 2 - 1);
             lv_obj_set_size(o, g_md_max_w, 2);
             y += line_h;
@@ -8717,10 +9749,12 @@ static void editor_md_refresh() {
 
         std::string disp = d.text;
         if(d.heading) disp += g_md_folded.count((int)i) ? "  [+]" : "  [-]";
-        // 首行缩进:纯段落行首补两个全角空格(标题/列表/引用/代码/分隔线除外)
+        // 首行缩进:纯段落行首补两个全角空格(标题/列表/引用/代码/分隔线除外)。
+        // 光标停在空行上时也补上,否则光标会落在行首,一打字才跳到缩进位置。
+        const bool caret_blank_line = ((int)i == ml.caret_line) && disp.empty();
         int indent_bytes = 0;
         if(g_settings.first_line_indent() && !d.heading && !d.rule && !d.muted &&
-           d.prefix_bytes == 0 && in_code[i] == 0 && !disp.empty()) {
+           d.prefix_bytes == 0 && in_code[i] == 0 && (!disp.empty() || caret_blank_line)) {
             disp = "\xe3\x80\x80\xe3\x80\x80" + disp;
             indent_bytes = 6;
         }
@@ -8738,9 +9772,12 @@ static void editor_md_refresh() {
         int rows = 1;
         for(const MdPiece &q : pieces)
             if(q.row + 1 > rows) rows = q.row + 1;
-        int h = rows * line_h;
+        int h = rows * line_h + md_para_extra(lines, i, in_code, line_h);
 
-        lv_color_t color = d.heading ? md_heading_color() : (d.muted ? g_theme.muted : g_theme.fg);
+        lv_color_t color = d.heading   ? md_heading_color_for(d.level)
+                           : d.quote   ? g_theme.quote
+                           : d.muted   ? g_theme.muted
+                                       : g_theme.fg;
 
         // 选区:落在本行的部分映射成显示坐标,再按排版碎片切成矩形
         if(sel_lo >= 0) {
@@ -8774,12 +9811,16 @@ static void editor_md_refresh() {
             int nlab = q.faux_bold ? 2 : 1;
             for(int d2 = 0; d2 < nlab; ++d2) {
                 lv_obj_t *o = md_label_in(g_md_labels, g_md_content, lbi++, q.font, letter_space, line_space);
-                lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+                obj_show(o);
                 lv_obj_set_pos(o, q.x + d2, y + q.row * line_h);
                 lv_obj_set_size(o, pw, letter_h);
                 lv_label_set_text(o, seg.c_str());
                 lv_obj_set_style_text_decor(o, (lv_text_decor_t)decor, 0);
-                lv_obj_set_style_text_color(o, q.st.invert ? g_theme.bg : color, 0);
+                lv_color_t pc = color;
+                if(q.st.invert) pc = g_theme.code_fg;
+                else if(q.st.link) pc = g_theme.link;
+                else if(q.st.marker) pc = g_theme.marker;
+                lv_obj_set_style_text_color(o, pc, 0);
             }
         }
 
@@ -8835,7 +9876,7 @@ static void editor_md_refresh() {
         if(caret_shown) {
             if(caret_x > g_md_max_w - 2) caret_x = g_md_max_w - 2;
             if(caret_x < 0) caret_x = 0;
-            lv_obj_remove_flag(g_md_caret, LV_OBJ_FLAG_HIDDEN);
+            obj_show(g_md_caret);
             lv_obj_set_pos(g_md_caret, caret_x, caret_y);
             lv_obj_set_size(g_md_caret, 2, letter_h);
             lv_obj_move_to_index(g_md_caret, -1);
@@ -9007,7 +10048,7 @@ static int md_render_block(lv_obj_t *content, std::vector<lv_obj_t *> &labels,
 
         if(d.rule) {
             lv_obj_t *o = md_rule_in(rules, content, rbi++);
-            lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+            obj_show(o);
             lv_obj_set_pos(o, 0, y + letter_h / 2 - 1);
             lv_obj_set_size(o, content_w, 2);
             y += line_h;
@@ -9033,8 +10074,11 @@ static int md_render_block(lv_obj_t *content, std::vector<lv_obj_t *> &labels,
         int rows = 1;
         for(const MdPiece &q : pieces)
             if(q.row + 1 > rows) rows = q.row + 1;
-        int h = rows * line_h;
-        lv_color_t color = d.heading ? md_heading_color() : (d.muted ? g_theme.muted : body_color);
+        int h = rows * line_h + md_para_extra(doc.lines, i, in_code, line_h);
+        lv_color_t color = d.heading   ? md_heading_color_for(d.level)
+                           : d.quote   ? g_theme.quote
+                           : d.muted   ? g_theme.muted
+                                       : body_color;
 
         md_push_deco(disp, pieces, y, line_h, letter_h, letter_space, boxes, dots, waves);
 
@@ -9048,12 +10092,16 @@ static int md_render_block(lv_obj_t *content, std::vector<lv_obj_t *> &labels,
             int nlab = q.faux_bold ? 2 : 1;
             for(int d2 = 0; d2 < nlab; ++d2) {
                 lv_obj_t *o = md_label_in(labels, content, lbi++, q.font, letter_space, line_space);
-                lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+                obj_show(o);
                 lv_obj_set_pos(o, q.x + d2, y + q.row * line_h);
                 lv_obj_set_size(o, pw, letter_h);
                 lv_label_set_text(o, seg.c_str());
                 lv_obj_set_style_text_decor(o, (lv_text_decor_t)decor, 0);
-                lv_obj_set_style_text_color(o, q.st.invert ? g_theme.bg : color, 0);
+                lv_color_t pc = color;
+                if(q.st.invert) pc = g_theme.code_fg;
+                else if(q.st.link) pc = g_theme.link;
+                else if(q.st.marker) pc = g_theme.marker;
+                lv_obj_set_style_text_color(o, pc, 0);
             }
         }
         y += h;
@@ -9103,54 +10151,98 @@ static std::string editor_prompt_text() {
     return "提示:" + g_prompt;
 }
 
-// 参考线画在视口自己的图层上,子标签之后绘制,正好压在线右侧。
-static void editor_vt_draw_guides(lv_event_t *e) {
-    if(!g_vt_view || !g_settings.vertical_reference_line()) return;
-    lv_layer_t *layer = lv_event_get_layer(e);
-    if(!layer) return;
+// lv_obj_remove_flag(HIDDEN) 不管当前是不是隐藏都会整块失效,每帧对可见标签调一次
+// 会把整屏拖进重绘。只在确实隐藏时才清标志。
+static void obj_show(lv_obj_t *o) {
+    if(o && lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+}
 
-    lv_draw_rect_dsc_t dsc;
-    lv_draw_rect_dsc_init(&dsc);
-    dsc.bg_color = g_theme.muted;
-    dsc.bg_opa = LV_OPA_50;
-    dsc.radius = 0;
-    dsc.border_width = 0;
+// 参考线画在视口自己的图层上,子标签之后绘制,正好压在线右侧。
+static void vt_guides_release() {
+    if(g_vt_guide_buf) {
+        free(g_vt_guide_buf);
+        g_vt_guide_buf = nullptr;
+    }
+    g_vt_guides = nullptr;
+    g_vt_guide_w = g_vt_guide_h = 0;
+    g_vt_guide_col = 0;
+    g_vt_guide_style = -1;
+}
+
+// 参考线只是几何图案,和正文无关。预渲染进一张 A8 遮罩图,换字号/主题/开关时才重画,
+// 平时每帧只画这一张图。以前在 DRAW_MAIN 里逐点画,dot 样式一列一百多个 1px 矩形,
+// 一次按键重绘要生成两三千个 draw task,单帧从 6ms 涨到 180ms。
+static void vt_guides_sync() {
+    if(!g_vt_view) return;
+    if(!g_settings.vertical_reference_line()) {
+        if(g_vt_guides) lv_obj_add_flag(g_vt_guides, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    int w = g_vt_m.w, h = g_vt_m.h;
+    if(w <= 0 || h <= 0) return;
 
     std::string sk = g_settings.vertical_reference_line_style();
-    VerticalGuideStyle style = VerticalGuideStyle::Solid;
-    if(sk == "dash") style = VerticalGuideStyle::Dash;
-    else if(sk == "dot") style = VerticalGuideStyle::Dot;
+    int style = sk == "dash" ? 1 : sk == "dot" ? 2 : 0;
+    bool same = g_vt_guides && g_vt_guide_w == w && g_vt_guide_h == h &&
+                g_vt_guide_col == g_vt_m.colAdvance && g_vt_guide_style == style &&
+                lv_color_eq(g_vt_guide_color, g_theme.muted);
+    if(same) {
+        obj_show(g_vt_guides);
+        return;
+    }
 
-    // 绘制回调里的坐标是屏幕绝对坐标,而列位置是视口局部坐标,必须加上视口原点,
-    // 否则参考线会整体偏到左上角,压在字上。
-    lv_area_t org;
-    lv_obj_get_coords(g_vt_view, &org);
+    if(g_vt_guides && g_vt_guide_buf && (g_vt_guide_w != w || g_vt_guide_h != h)) {
+        // 先分配新的再释放旧的:分配失败时 canvas 仍指向一块有效内存。
+        uint8_t *nb = (uint8_t *)malloc((size_t)w * (size_t)h);
+        if(!nb) return;
+        free(g_vt_guide_buf);
+        g_vt_guide_buf = nb;
+        lv_canvas_set_buffer(g_vt_guides, g_vt_guide_buf, w, h, LV_COLOR_FORMAT_A8);
+    }
+    if(!g_vt_guide_buf) {
+        g_vt_guide_buf = (uint8_t *)malloc((size_t)w * (size_t)h);
+        if(!g_vt_guide_buf) return;
+    }
+    if(!g_vt_guides) {
+        g_vt_guides = lv_canvas_create(g_vt_view);
+        lv_obj_set_style_radius(g_vt_guides, 0, 0);
+        lv_obj_set_style_border_width(g_vt_guides, 0, 0);
+        lv_obj_set_style_pad_all(g_vt_guides, 0, 0);
+        lv_obj_set_style_bg_opa(g_vt_guides, LV_OPA_TRANSP, 0);
+        lv_obj_remove_flag(g_vt_guides, LV_OBJ_FLAG_SCROLLABLE);
+    }
+    memset(g_vt_guide_buf, 0, (size_t)w * (size_t)h);
 
     // 参考线落在两列之间的空档正中。列宽和间距都随字号变,这里现算而不是写死。
     int lh = lv_font_get_line_height(editor_font());
     int gap = g_vt_m.colAdvance - lh;
     if(gap < 2) gap = 2;
-    int rightGuideX = org.x1 + g_vt_m.x + g_vt_m.w - g_vt_m.colAdvance + lh + gap / 2;
-    int top = org.y1 + g_vt_m.y;
-    int bottom = org.y1 + g_vt_m.y + g_vt_m.h;
-
+    int rightX = w - g_vt_m.colAdvance + lh + gap / 2;
+    int step = style == 1 ? 8 : style == 2 ? 4 : 1;
+    int seg = style == 1 ? 5 : style == 2 ? 1 : h;
     for(int i = 0; i <= g_vt_m.cols; ++i) {
-        int gx = rightGuideX - i * g_vt_m.colAdvance;
-        if(style == VerticalGuideStyle::Solid) {
-            lv_area_t a{gx, top, gx, bottom};
-            lv_draw_rect(layer, &dsc, &a);
-            continue;
-        }
-        int step = style == VerticalGuideStyle::Dash ? 8 : 4;
-        int seg = style == VerticalGuideStyle::Dash ? 5 : 1;
-        for(int y = top; y < bottom; y += step) {
+        int gx = rightX - i * g_vt_m.colAdvance;
+        if(gx < 0 || gx >= w) continue;
+        for(int y = 0; y < h; y += step) {
             int h2 = seg;
-            if(y + h2 > bottom) h2 = bottom - y;
+            if(y + h2 > h) h2 = h - y;
             if(h2 <= 0) continue;
-            lv_area_t a{gx, y, gx, y + h2 - 1};
-            lv_draw_rect(layer, &dsc, &a);
+            memset(g_vt_guide_buf + (size_t)y * (size_t)w + gx, LV_OPA_50, (size_t)h2);
         }
     }
+
+    lv_canvas_set_buffer(g_vt_guides, g_vt_guide_buf, w, h, LV_COLOR_FORMAT_A8);
+    lv_obj_set_style_image_recolor(g_vt_guides, g_theme.muted, 0);
+    lv_obj_set_style_image_recolor_opa(g_vt_guides, LV_OPA_COVER, 0);
+    lv_obj_set_pos(g_vt_guides, g_vt_m.x, g_vt_m.y);
+    lv_obj_set_size(g_vt_guides, w, h);
+    lv_obj_move_to_index(g_vt_guides, 0);   // 垫到所有列标签下面
+    obj_show(g_vt_guides);
+    g_vt_guide_w = w;
+    g_vt_guide_h = h;
+    g_vt_guide_col = g_vt_m.colAdvance;
+    g_vt_guide_style = style;
+    g_vt_guide_color = g_theme.muted;
 }
 
 // 竖排的装饰几何与 ESP32 对齐:反白是整格实心块,下划线/删除线是列左侧/中央的
@@ -9166,13 +10258,15 @@ static void editor_vt_draw_deco(lv_event_t *e) {
     dsc.radius = 0;
     dsc.border_width = 0;
     dsc.bg_opa = LV_OPA_COVER;
-    dsc.bg_color = g_theme.fg;
-    for(const std::vector<lv_area_t> *tbl : {&g_vt_box_rects, &g_vt_deco_rects}) {
-        for(const lv_area_t &a : *tbl) {
+    auto draw_tbl = [&](const std::vector<lv_area_t> &tbl, lv_color_t color) {
+        dsc.bg_color = color;
+        for(const lv_area_t &a : tbl) {
             lv_area_t r{a.x1 + org.x1, a.y1 + org.y1, a.x2 + org.x1, a.y2 + org.y1};
             lv_draw_rect(layer, &dsc, &r);
         }
-    }
+    };
+    draw_tbl(g_vt_box_rects, g_theme.code_bg);
+    draw_tbl(g_vt_deco_rects, g_theme.deco);
 }
 
 static lv_obj_t *vt_col_at(int idx) {
@@ -9186,7 +10280,11 @@ static lv_obj_t *vt_col_at(int idx) {
     lv_obj_set_style_text_font(o, editor_font(), 0);
     lv_obj_set_style_text_letter_space(o, 0, 0);
     lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    // LVGL 的 label 默认带 "Text"(LV_WIDGETS_HAS_DEFAULT_VALUE)。空列不会走到
+    // set_text,不先清掉就会在列顶留下这个词。
+    lv_label_set_text(o, "");
     g_vt_cols.push_back(o);
+    g_vt_col_txt.emplace_back();
     return o;
 }
 
@@ -9203,7 +10301,9 @@ static lv_obj_t *vt_prompt_col_at(int idx) {
     lv_obj_set_style_text_color(o, g_theme.muted, 0);
     lv_obj_set_style_text_letter_space(o, 0, 0);
     lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    lv_label_set_text(o, "");
     g_vt_prompt_cols.push_back(o);
+    g_vt_prompt_txt.emplace_back();
     return o;
 }
 
@@ -9218,7 +10318,9 @@ static lv_obj_t *vt_cell_at(int idx) {
     lv_obj_set_style_text_align(o, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_letter_space(o, 0, 0);
     lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    lv_label_set_text(o, "");
     g_vt_cells.push_back(o);
+    g_vt_cell_txt.emplace_back();
     return o;
 }
 
@@ -9236,9 +10338,13 @@ static lv_obj_t *vt_mark_at(int idx) {
     return o;
 }
 
-static lv_color_t vt_kind_color(VerticalCellKind kind) {
-    if(kind == VerticalCellKind::Heading) return md_heading_color();
-    if(kind == VerticalCellKind::Muted || kind == VerticalCellKind::Rule) return g_theme.muted;
+static lv_color_t vt_cell_color(const VerticalCell &c) {
+    if(c.style.invert) return g_theme.code_fg;
+    if(c.style.link) return g_theme.link;
+    if(c.style.marker) return g_theme.marker;
+    if(c.kind == VerticalCellKind::Heading) return md_heading_color_for(c.headingLevel);
+    if(c.kind == VerticalCellKind::Quote) return g_theme.quote;
+    if(c.kind == VerticalCellKind::Muted || c.kind == VerticalCellKind::Rule) return g_theme.muted;
     return g_theme.fg;
 }
 
@@ -9434,6 +10540,9 @@ static void editor_vt_create(int x, int y, int w, int h) {
     g_vt_marks.clear();
     g_vt_cells.clear();
     g_vt_prompt_cols.clear();
+    g_vt_col_txt.clear();
+    g_vt_cell_txt.clear();
+    g_vt_prompt_txt.clear();
     g_vt_box_rects.clear();
     g_vt_deco_rects.clear();
     g_ed_sel_anchor = -1;
@@ -9450,7 +10559,6 @@ static void editor_vt_create(int x, int y, int w, int h) {
     lv_obj_set_style_bg_color(g_vt_view, g_theme.bg, 0);
     lv_obj_set_style_bg_opa(g_vt_view, LV_OPA_COVER, 0);
     lv_obj_set_scrollbar_mode(g_vt_view, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_add_event_cb(g_vt_view, editor_vt_draw_guides, LV_EVENT_DRAW_MAIN, nullptr);
     lv_obj_add_event_cb(g_vt_view, editor_vt_draw_deco, LV_EVENT_DRAW_MAIN, nullptr);
 
     g_vt_caret = lv_obj_create(g_vt_view);
@@ -9518,7 +10626,8 @@ static void editor_vt_refresh() {
     }
 
     VerticalData data = build_vertical_data(ml.lines, g_vt_m.rows, &hidden, md_on, &g_md_folded,
-                                            ml.caret_line, ml.caret_rel);
+                                            ml.caret_line, ml.caret_rel,
+                                            g_settings.first_line_indent());
     vt_apply_punct(data, editor_font());
     g_vt_data = data;
     g_vt_doc = ml;
@@ -9537,6 +10646,7 @@ static void editor_vt_refresh() {
     // 跳过,自然变成留白(和横排那条走同一个思路)。
     if(!tw && g_vt_scroll > maxScroll) g_vt_scroll = maxScroll;
     if(!tw && g_vt_scroll < 0) g_vt_scroll = 0;
+    vt_guides_sync();
 
     int right = g_vt_m.x + g_vt_m.w - g_vt_m.colAdvance;
     int col_h = g_vt_m.rows * g_vt_m.rowAdvance;
@@ -9555,7 +10665,7 @@ static void editor_vt_refresh() {
         for(int i = col.start; i < col.end && !styled; ++i)
             styled = cells[i].style.bold || cells[i].style.italic || cells[i].style.strike ||
                      cells[i].style.underline || cells[i].style.invert || cells[i].style.emph ||
-                     cells[i].style.wavy;
+                     cells[i].style.wavy || cells[i].style.link || cells[i].style.marker;
         // 有需要格内挪位的竖排标点时整列也得逐格摆:列标签里没法只挪其中一个字
         bool punct = !styled && vt_col_has_placed_punct(cells, col.start, col.end);
 
@@ -9579,15 +10689,24 @@ static void editor_vt_refresh() {
                 VtPunctPlace pl = vt_punct_place(vt_cell_cp(c.glyph));
                 lv_point_t off = vt_punct_offset(pl, lh);
                 for(int d = 0; d < (faux ? 2 : 1); ++d) {
-                    lv_obj_t *g = vt_cell_at(cell_i++);
-                    lv_obj_remove_flag(g, LV_OBJ_FLAG_HIDDEN);
+                    int si = cell_i++;
+                    lv_obj_t *g = vt_cell_at(si);
+                    obj_show(g);
                     lv_obj_set_style_text_font(g, f, 0);
                     lv_obj_set_style_text_decor(g, LV_TEXT_DECOR_NONE, 0);
-                    lv_obj_set_style_text_color(g, c.style.invert ? g_theme.bg : vt_kind_color(c.kind), 0);
+                    lv_obj_set_style_text_color(g, vt_cell_color(c), 0);
                     lv_obj_set_pos(g, cx + d + off.x, cy + off.y);
                     lv_obj_set_size(g, lh, g_vt_m.rowAdvance);
                     // 省略号画成小方点,横排那三个点就别再画了
-                    lv_label_set_text(g, pl == VtPunctPlace::Stack ? "" : c.glyph.c_str());
+                    if(pl == VtPunctPlace::Stack) {
+                        if(!g_vt_cell_txt[si].empty()) {
+                            lv_label_set_text(g, "");
+                            g_vt_cell_txt[si].clear();
+                        }
+                    } else if(g_vt_cell_txt[si] != c.glyph) {
+                        lv_label_set_text(g, c.glyph.c_str());
+                        g_vt_cell_txt[si] = c.glyph;
+                    }
                 }
                 if(pl == VtPunctPlace::Stack) {
                     // 省略号:横排的三点竖过来,平移做不到,画成三个小方点
@@ -9634,13 +10753,16 @@ static void editor_vt_refresh() {
             disp += cells[i].glyph;
         }
         lv_obj_t *o = vt_col_at(ci);
-        lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+        obj_show(o);
         lv_obj_set_pos(o, right - ci * g_vt_m.colAdvance, g_vt_m.y);
         lv_obj_set_size(o, lh, col_h);
         lv_obj_set_style_text_line_space(o, g_vt_m.rowAdvance - lh, 0);
         lv_obj_set_style_text_color(
-            o, vt_kind_color(col.start < col.end ? cells[col.start].kind : VerticalCellKind::Normal), 0);
-        lv_label_set_text(o, disp.c_str());
+            o, col.start < col.end ? vt_cell_color(cells[col.start]) : g_theme.fg, 0);
+        if(g_vt_col_txt[ci] != disp) {
+            lv_label_set_text(o, disp.c_str());
+            g_vt_col_txt[ci] = disp;
+        }
     }
     for(int ci = g_vt_m.cols; ci < (int)g_vt_cols.size(); ++ci)
         lv_obj_add_flag(g_vt_cols[ci], LV_OBJ_FLAG_HIDDEN);
@@ -9677,14 +10799,23 @@ static void editor_vt_refresh() {
                     VtPunctPlace pl = vt_punct_place(vt_cell_cp(ch));
                     lv_point_t off = vt_punct_offset(pl, lh);
                     int cy = g_vt_m.y + row * g_vt_m.rowAdvance;
-                    lv_obj_t *g = vt_cell_at(cell_i++);
-                    lv_obj_remove_flag(g, LV_OBJ_FLAG_HIDDEN);
+                    int si = cell_i++;
+                    lv_obj_t *g = vt_cell_at(si);
+                    obj_show(g);
                     lv_obj_set_style_text_font(g, editor_font(), 0);
                     lv_obj_set_style_text_decor(g, LV_TEXT_DECOR_NONE, 0);
                     lv_obj_set_style_text_color(g, g_theme.muted, 0);
                     lv_obj_set_pos(g, px + off.x, cy + off.y);
                     lv_obj_set_size(g, lh, g_vt_m.rowAdvance);
-                    lv_label_set_text(g, pl == VtPunctPlace::Stack ? "" : ch.c_str());
+                    if(pl == VtPunctPlace::Stack) {
+                        if(!g_vt_cell_txt[si].empty()) {
+                            lv_label_set_text(g, "");
+                            g_vt_cell_txt[si].clear();
+                        }
+                    } else if(g_vt_cell_txt[si] != ch) {
+                        lv_label_set_text(g, ch.c_str());
+                        g_vt_cell_txt[si] = ch;
+                    }
                     if(pl == VtPunctPlace::Stack) {
                         int dx = px + lh / 2 - 1;
                         for(int py : {cy + 3, cy + lh / 2 - 1, cy + lh - 5})
@@ -9700,11 +10831,14 @@ static void editor_vt_refresh() {
                 disp += parts[k].substr(p, step - p);
                 p = step;
             }
-            lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+            obj_show(o);
             lv_obj_set_pos(o, px, g_vt_m.y);
             lv_obj_set_size(o, lh, pcol_h);
             lv_obj_set_style_text_line_space(o, g_vt_m.rowAdvance - lh, 0);
-            lv_label_set_text(o, disp.c_str());
+            if(g_vt_prompt_txt[k] != disp) {
+                lv_label_set_text(o, disp.c_str());
+                g_vt_prompt_txt[k] = disp;
+            }
         }
         for(int k = (int)parts.size(); k < (int)g_vt_prompt_cols.size(); ++k)
             lv_obj_add_flag(g_vt_prompt_cols[k], LV_OBJ_FLAG_HIDDEN);
@@ -9734,7 +10868,7 @@ static void editor_vt_refresh() {
             auto flush_run = [&]() {
                 if(runStart < 0) return;
                 lv_obj_t *o = vt_mark_at(nmark++);
-                lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+                obj_show(o);
                 lv_obj_set_pos(o, right - ci * g_vt_m.colAdvance - 1,
                                g_vt_m.y + runStart * g_vt_m.rowAdvance - 1);
                 lv_obj_set_size(o, lh + 2, (runEnd - runStart) * g_vt_m.rowAdvance + 2);
@@ -9765,7 +10899,7 @@ static void editor_vt_refresh() {
             if(row >= g_vt_m.rows) row = g_vt_m.rows - 1;
             if(row < 0) row = 0;
             int ci = cursorCol - g_vt_scroll;
-            lv_obj_remove_flag(g_vt_caret, LV_OBJ_FLAG_HIDDEN);
+            obj_show(g_vt_caret);
             lv_obj_set_pos(g_vt_caret, right - ci * g_vt_m.colAdvance + 2,
                            g_vt_m.y + row * g_vt_m.rowAdvance + g_vt_m.rowAdvance - 4);
             lv_obj_set_size(g_vt_caret, lh - 4 > 2 ? lh - 4 : 2, 3);
@@ -9832,6 +10966,129 @@ static void editor_delete_selection() {
     lv_textarea_set_text(g_editor, s.c_str());
     g_ed_sel_anchor = -1;
     vt_set_caret_byte(lo);
+}
+
+// 把光标所在行设成指定层级的标题:去掉旧的 # 前缀,换成新层级,保留原有正文。
+static void editor_set_heading_level(int level) {
+    if(!g_editor || level < 1 || level > 6) return;
+    const char *t = lv_textarea_get_text(g_editor);
+    std::string s = t ? t : "";
+    int caret = editor_caret_byte();
+    if(caret < 0) caret = 0;
+    if(caret > (int)s.size()) caret = (int)s.size();
+    int ls = 0;
+    if(caret > 0) {
+        size_t p = s.rfind('\n', (size_t)caret - 1);
+        ls = (p == std::string::npos) ? 0 : (int)p + 1;
+    }
+    size_t le = s.find('\n', (size_t)caret);
+    if(le == std::string::npos) le = s.size();
+
+    std::string line = s.substr((size_t)ls, le - (size_t)ls);
+    size_t lead = 0;
+    while(lead < line.size() && line[lead] == ' ') lead++;
+    size_t h = 0;
+    while(lead + h < line.size() && line[lead + h] == '#' && h < 6) h++;
+    size_t body = lead;
+    if(h >= 1 && (lead + h == line.size() || line[lead + h] == ' ')) {
+        body = lead + h;
+        while(body < line.size() && line[body] == ' ') body++;
+    }
+    std::string newline = line.substr(0, lead) + std::string((size_t)level, '#') + " " +
+                          line.substr(body);
+    if(newline == line) return;
+    int delta = (int)newline.size() - (int)line.size();
+    auto map_pos = [&](int old_pos) -> int {
+        if(old_pos < ls) return old_pos;
+        if(old_pos >= (int)le) return old_pos + delta;
+        int rel = old_pos - ls;
+        if(rel <= (int)body) return ls + (int)lead + level + 1;
+        return old_pos + delta;
+    };
+    int new_caret = map_pos(caret);
+    int new_anchor = g_ed_sel_anchor >= 0 ? map_pos(g_ed_sel_anchor) : -1;
+
+    editor_record_undo();
+    std::string out = s.substr(0, (size_t)ls) + newline + s.substr(le);
+    lv_textarea_set_text(g_editor, out.c_str());
+    g_ed_sel_anchor = -1;
+    vt_set_caret_byte(new_caret);
+    if(new_anchor >= 0 && new_anchor != new_caret) g_ed_sel_anchor = new_anchor;
+}
+
+// 给选区包上 Markdown 行内标记,光标落到闭标记之后,让渲染层立刻隐藏标记显示样式。
+static void editor_wrap_selection(const char *mark, const char *status) {
+    if(!g_editor) return;
+    int lo, hi;
+    editor_sel_range(lo, hi);
+    const char *t = lv_textarea_get_text(g_editor);
+    std::string s = t ? t : "";
+    if(lo < 0) lo = 0;
+    if(hi > (int)s.size()) hi = (int)s.size();
+    if(hi <= lo) return;
+    std::string m = mark;
+    std::string sel = s.substr(lo, hi - lo);
+    editor_record_undo();
+    std::string out = s.substr(0, lo) + m + sel + m + s.substr(hi);
+    lv_textarea_set_text(g_editor, out.c_str());
+    g_ed_sel_anchor = -1;
+    vt_set_caret_byte(lo + (int)m.size() + (int)sel.size() + (int)m.size());
+    set_status(status);
+}
+
+// 在当前行下一行插入列表项;当前行是空行时直接把它变成列表项。
+static void editor_insert_list_line(const char *mark, const char *status) {
+    if(!g_editor) return;
+    const char *t = lv_textarea_get_text(g_editor);
+    std::string s = t ? t : "";
+    int caret = editor_caret_byte();
+    if(caret < 0) caret = 0;
+    if(caret > (int)s.size()) caret = (int)s.size();
+    size_t ls = 0;
+    if(caret > 0) {
+        size_t p = s.rfind('\n', (size_t)caret - 1);
+        ls = p == std::string::npos ? 0 : p + 1;
+    }
+    size_t le = s.find('\n', (size_t)caret);
+    if(le == std::string::npos) le = s.size();
+    std::string cur = s.substr(ls, le - ls);
+    std::string m = mark;
+    editor_record_undo();
+    std::string out;
+    int new_caret = 0;
+    if(cur.find_first_not_of(" \t") == std::string::npos) {
+        out = s.substr(0, ls) + m + s.substr(le);
+        new_caret = (int)ls + (int)m.size();
+    } else {
+        out = s.substr(0, le) + "\n" + m + s.substr(le);
+        new_caret = (int)le + 1 + (int)m.size();
+    }
+    lv_textarea_set_text(g_editor, out.c_str());
+    g_ed_sel_anchor = -1;
+    vt_set_caret_byte(new_caret);
+    set_status(status);
+}
+
+// 把选区文字变成链接文字,补成 [文字]() 并把光标放进括号里等着填 URL。
+static void editor_make_link() {
+    if(!g_editor) return;
+    int lo, hi;
+    editor_sel_range(lo, hi);
+    const char *t = lv_textarea_get_text(g_editor);
+    std::string s = t ? t : "";
+    if(lo < 0) lo = 0;
+    if(hi > (int)s.size()) hi = (int)s.size();
+    if(hi <= lo) {
+        set_status("先选中链接文字");
+        return;
+    }
+    std::string sel = s.substr(lo, hi - lo);
+    editor_record_undo();
+    std::string out = s.substr(0, lo) + "[" + sel + "]()" + s.substr(hi);
+    lv_textarea_set_text(g_editor, out.c_str());
+    g_ed_sel_anchor = -1;
+    vt_set_caret_byte(lo + 1 + (int)sel.size() + 2);
+    set_status("已创建链接，请输入链接地址");
 }
 
 // 纯文本模式(没有 Markdown/竖排叠加层)时,选区交给 lv_textarea 自带的标签
@@ -10165,7 +11422,7 @@ static void ai_chat_rebuild_msgs() {
             y += lv_obj_get_height(tl);
         } else {
             y = md_render_block(g_ai_chat.content, g_ai_chat.labels, g_ai_chat.rules, lbi, rbi, y,
-                                m.content, inner_w, k_md_line_space,
+                                m.content, inner_w, k_md_line_space_default,
                                 error ? g_theme.muted : g_theme.fg, false,
                                 g_ai_chat.boxes, g_ai_chat.dots, g_ai_chat.waves, nullptr);
         }
@@ -10745,7 +12002,7 @@ static void editor_toggle_fold() {
         set_status("已展开标题");
     } else {
         g_md_folded.insert(target);
-        set_status("已折叠标题 · Ctrl+T 再按一次展开");
+        set_status("已折叠标题 · Alt+Z 再按一次展开");
     }
     if(g_vt_view) editor_vt_refresh();
     else editor_md_refresh();
@@ -10872,7 +12129,6 @@ static void start_weather_fetch(bool auto_mode) {
         if(!auto_mode) set_status("请先在设置中设置天气地区");
         return;
     }
-    if(auto_mode && !(g_wifi.powered() && g_wifi.status().connected)) return;
     if(g_weather_busy.exchange(true)) {
         if(!auto_mode) set_status("天气获取中，请稍候");
         return;
@@ -10884,15 +12140,37 @@ static void start_weather_fetch(bool auto_mode) {
         std::lock_guard<std::mutex> lk(g_weather_mutex);
         g_weather_result = WeatherResult();
     }
-    std::thread([city]() {
-        WeatherResult result = weather_fetch_current(city);
-        {
-            std::lock_guard<std::mutex> lk(g_weather_mutex);
-            g_weather_result = result;
-        }
-        g_weather_busy = false;
-        g_weather_ready = true;
-    }).detach();
+    try {
+        std::thread([city, auto_mode]() {
+            WeatherResult result;
+            try {
+                // 自动获取时先确认 WiFi 连着;wpa_cli 不能放在 UI 线程上跑
+                if(auto_mode && !(g_wifi.powered() && g_wifi.status().connected)) {
+                    result.error = "当前未连接 WiFi";
+                } else {
+                    result = weather_fetch_current(city);
+                }
+            } catch(const std::exception &e) {
+                result = WeatherResult();
+                result.error = e.what() && *e.what() ? e.what() : "获取失败";
+            } catch(...) {
+                result = WeatherResult();
+                result.error = "获取失败";
+            }
+            try {
+                std::lock_guard<std::mutex> lk(g_weather_mutex);
+                g_weather_result = std::move(result);
+            } catch(...) {
+            }
+            // 先置 ready 再放开 busy:否则主线程可能在新任务清空结果之后才看到 ready。
+            g_weather_ready.store(true, std::memory_order_release);
+            g_weather_busy.store(false, std::memory_order_release);
+        }).detach();
+    } catch(...) {
+        g_weather_ready.store(false, std::memory_order_relaxed);
+        g_weather_busy.store(false, std::memory_order_release);
+        if(!auto_mode) set_status("无法启动天气任务");
+    }
 }
 
 // 主线程轮询:只有还停在原来的模板会话里才应用,否则丢弃。
@@ -10922,12 +12200,23 @@ static void editor_refresh_after_change() {
 }
 
 static void handle_editor(int key) {
+    uint32_t caret_before = g_editor ? lv_textarea_get_cursor_pos(g_editor) : 0;
+    int anchor_before = g_ed_sel_anchor;
     handle_editor_keys(key);
-    editor_refresh_after_change();
+    // 竖排/叠加层每键整篇重排 + 全屏重绘很贵。组字、翻页、选候选这些按键既不改字也不
+    // 移光标,屏幕内容一点没变,只有候选条在变(handle_editor_keys 里已经更新过)。
+    bool changed = g_ed_text_dirty ||
+                   (g_editor && lv_textarea_get_cursor_pos(g_editor) != caret_before) ||
+                   g_ed_sel_anchor != anchor_before;
+    if(g_vt_view) { if(changed) editor_vt_refresh(); }
+    else if(g_md_view) { if(changed) editor_md_refresh(); }
+    else { editor_sel_sync_label(); editor_follow_cursor(); }
+    g_ed_text_dirty = false;
     // 候选条得按「这一键之后」的光标行摆:编辑器是在上面这几步才滚到新位置的(叠加层
     // 还趁排版顺手记下光标行的屏幕坐标),而 handle_editor_keys() 里那次 update_ime_bar()
-    // 跑在前面,读到的还是滚之前的位置。没组字就没什么可摆的,省下这一次调用。
-    if(g_linux_ime.composing()) update_ime_bar();
+    // 跑在前面,读到的还是滚之前的位置。没组字就没什么可摆的,省下这一次调用;
+    // 这次没重排(位置没动),前面那次摆的就是最终位置,也不必再算。
+    if(changed && g_linux_ime.composing()) update_ime_bar();
     if(g_file_panel_state.active) draw_file_panel();
 }
 
@@ -11046,14 +12335,54 @@ static void handle_editor_keys(int key) {
     // 这两个专用键码不会被输入法当普通按键处理。
     if(key == KEY_TOC) { editor_toc_open(); return; }
     if(key == KEY_MD_TOGGLE) { editor_md_toggle_live(); return; }
+    if(key == KEY_ALT_Z) { editor_toggle_fold(); return; }
+    if(key == 0x14) {  // Ctrl+T:下一行插入任务列表
+        editor_insert_list_line("- [ ] ", "已插入任务列表");
+        update_ime_bar();
+        return;
+    }
+    if(key == 0x0C) {  // Ctrl+L:选区文字转链接,光标落到括号内
+        editor_make_link();
+        update_ime_bar();
+        return;
+    }
+    if(key == KEY_UNORDERED_LIST) {  // Ctrl+-:下一行插入无序列表
+        editor_insert_list_line("- ", "已插入无序列表");
+        update_ime_bar();
+        return;
+    }
+    if(key == KEY_ORDERED_LIST) {  // Ctrl+0:插入有序列表
+        editor_insert_list_line("1. ", "已插入有序列表");
+        update_ime_bar();
+        return;
+    }
+    if(key >= KEY_HEADING_BASE && key < KEY_HEADING_BASE + 6) {
+        editor_set_heading_level(key - KEY_HEADING_BASE + 1);
+        update_ime_bar();
+        return;
+    }
     if(key == KEY_IME_TOGGLE) {
         g_linux_ime.toggle();
         update_ime_bar();
         return;
     }
-    // Shift+方向键选字:横排拉选区、竖排按格走。必须抢在输入法前面——fcitx5 后端会把
-    // Shift+方向键翻成 Shift+Left 发给 rime,rime 收下就轮不到编辑器了(设备键表里
-    // Shift+方向键 发的是 KEY_SHIFT_*,普通方向键走 CSI,两者本来就不冲突)。
+    // 选区行内格式:有选区时把选中文字包成对应的 Markdown 标记。
+    if(key == 0x02 || key == KEY_CTRL_I || key == 0x15 || key == KEY_CTRL_H ||
+       key == KEY_INLINE_CODE || key == KEY_STRIKE) {
+        if(g_ed_sel_anchor >= 0 && !editor_selected_text().empty()) {
+            if(key == 0x02) editor_wrap_selection("**", "已加粗");
+            else if(key == KEY_CTRL_I) editor_wrap_selection("*", "已斜体");
+            else if(key == 0x15) editor_wrap_selection("__", "已加下划线");
+            else if(key == KEY_CTRL_H) editor_wrap_selection("==", "已高亮");
+            else if(key == KEY_INLINE_CODE) editor_wrap_selection("`", "已设为代码");
+            else editor_wrap_selection("~~", "已加删除线");
+        }
+        update_ime_bar();
+        return;
+    }
+    // Shift+方向键选字:横排拉选区、竖排按格走。必须抢在输入法前面——fcitx5 / rime
+    // 直连后端会把 Shift+方向键翻成 Shift+Left 发给 rime,rime 收下就轮不到编辑器了
+    // (设备键表里 Shift+方向键 发的是 KEY_SHIFT_*,普通方向键走 CSI,两者本来就不冲突)。
     if(!g_linux_ime.composing() && (key == KEY_SHIFT_LEFT || key == KEY_SHIFT_RIGHT ||
                                     key == KEY_SHIFT_UP || key == KEY_SHIFT_DOWN)) {
         if(g_vt_view) {
@@ -11187,7 +12516,6 @@ static void handle_editor_keys(int key) {
         else set_status("保存失败，无法查看历史");
         return;
     }
-    if(key == 0x14) { editor_toggle_fold(); return; }
     if(key == 0x1A) { set_status(editor_undo() ? "已撤销" : "没有可撤销内容"); return; }
     if(key == KEY_REDO || key == 0x12) { set_status(editor_redo() ? "已重做" : "没有可重做内容"); return; }
     // 竖排:方向键按「格」走(上下 = 前后一字符,左右 = 左右一列),Shift 拉选区。
@@ -11326,12 +12654,91 @@ static std::string clip_preview(int idx, size_t max_bytes) {
     return out;
 }
 
-// 停 HTTP 服务,并只在「WiFi 是本菜单连的」时断开,别踢掉用户原来的连接。
-static void clip_web_stop_resources() {
-    if(clip_web_active()) clip_web_stop();
-    if(g_clip_menu.wifi_owned) {
+// 网络剪贴板要连 WiFi + 拉 IP,原来全在 UI 线程上跑,断网时最多卡 ~3 秒。
+// 挪到后台线程,UI 只负责轮询结果(见 clip_web_poll)。全局单飞:同一时刻只跑
+// 一个连接任务,重复按 w 复用在途任务,按 Esc 则标记丢弃等它跑完回收。
+struct ClipWebJob {
+    bool running = false;
+    bool done = false;
+    bool consumed = true;
+    bool want_discard = false;  // UI 已放弃(返回列表/关菜单),结果到了直接回收
+    bool ok = false;
+    bool wifi_owned = false;    // 这次任务连上的 WiFi(结束时归还需断开)
+    std::string ip;
+    std::string msg;
+};
+static ClipWebJob g_clip_web_job;
+static std::mutex g_clip_web_mutex;
+
+static void clip_web_connect_worker() {
+    std::string failure;
+    std::string ip;
+    bool owned = false;
+
+    WifiStatus st = g_wifi.status();
+    if(!st.connected) {
+        std::vector<WifiSavedNetwork> saved = g_wifi.list_networks();
+        if(saved.empty()) {
+            failure = "没有已保存的 WiFi,请先在设置里连接";
+        } else {
+            std::string msg;
+            if(!g_wifi.select_network(saved.front().id, msg)) {
+                failure = msg.empty() ? "WiFi 连接失败" : ("连接失败: " + msg);
+            } else {
+                owned = true;
+                for(int i = 0; i < 20; ++i) {
+                    st = g_wifi.status();
+                    if(st.connected) break;
+                    usleep(150000);
+                }
+            }
+        }
+    }
+    if(failure.empty()) {
+        if(!st.connected || st.ip.empty()) {
+            failure = "获取 IP 失败";
+        } else if(!clip_web_start(80)) {
+            failure = "服务启动失败(端口被占用?)";
+        } else {
+            ip = st.ip;
+        }
+    }
+    // 失败就不要留下这次任务连上的那根线。
+    if(!failure.empty() && owned) {
         std::string msg;
         g_wifi.disconnect(msg);
+        owned = false;
+    }
+
+    std::lock_guard<std::mutex> lk(g_clip_web_mutex);
+    g_clip_web_job.running = false;
+    g_clip_web_job.done = true;
+    g_clip_web_job.consumed = false;
+    g_clip_web_job.ok = failure.empty();
+    g_clip_web_job.wifi_owned = owned;
+    g_clip_web_job.ip = ip;
+    g_clip_web_job.msg = failure;
+}
+
+// 停 HTTP 服务,并只在「WiFi 是本菜单连的」时断开,别踢掉用户原来的连接。
+static void clip_web_stop_resources() {
+    // 在途任务:标记丢弃,后台跑完后由 clip_web_poll 回收(它可能连了网/起了服务)。
+    // 已完成未消费的结果:现在直接回收。
+    ClipWebJob stale;
+    bool take_stale = false;
+    {
+        std::lock_guard<std::mutex> lk(g_clip_web_mutex);
+        if(g_clip_web_job.running) {
+            g_clip_web_job.want_discard = true;
+        } else if(g_clip_web_job.done && !g_clip_web_job.consumed) {
+            stale = g_clip_web_job;
+            g_clip_web_job = ClipWebJob{};
+            take_stale = true;
+        }
+    }
+    if(clip_web_active()) clip_web_stop();
+    if((take_stale && stale.wifi_owned) || g_clip_menu.wifi_owned) {
+        wifi_disconnect_async();
         g_clip_menu.wifi_owned = false;
     }
     g_clip_menu.web = false;
@@ -11433,56 +12840,82 @@ static void clip_menu_close() {
     if(g_screen == Screen::Editor && g_editor) update_ime_bar();
 }
 
+// 后台连接任务的结果回主线程:成功就贴地址,失败就贴提示;若期间菜单已关
+// (want_discard)或已不在网络页,则把任务可能连上的 WiFi / 起来的服务回收掉。
+static void clip_web_poll() {
+    ClipWebJob job;
+    bool apply = false;
+    bool reclaim = false;
+    {
+        std::lock_guard<std::mutex> lk(g_clip_web_mutex);
+        if(!g_clip_web_job.done || g_clip_web_job.consumed) return;
+        job = g_clip_web_job;
+        g_clip_web_job = ClipWebJob{};
+        if(job.want_discard || !g_clip_menu.active || !g_clip_menu.web) reclaim = true;
+        else apply = true;
+    }
+    if(reclaim) {
+        if(job.ok && clip_web_active()) clip_web_stop();
+        if(job.wifi_owned) wifi_disconnect_async();
+        return;
+    }
+    if(apply) {
+        g_clip_menu.wifi_owned = job.wifi_owned;
+        if(job.ok) {
+            g_clip_menu.web_url = "http://" + job.ip + "/";
+            g_clip_menu.web_msg.clear();
+        } else {
+            g_clip_menu.web_msg = job.msg.empty() ? "WiFi 连接失败" : job.msg;
+        }
+        draw_clip_menu();
+    }
+}
+
 static void clip_enter_web() {
     g_clip_menu.web = true;
     g_clip_menu.web_url.clear();
     g_clip_menu.web_msg = "正在连接 WiFi...";
     draw_clip_menu();
 
-    WifiStatus st = g_wifi.status();
-    if(!st.connected) {
-        std::vector<WifiSavedNetwork> saved = g_wifi.list_networks();
-        if(saved.empty()) {
-            g_clip_menu.web_msg = "没有已保存的 WiFi,请先在设置里连接";
-            draw_clip_menu();
-            return;
-        }
-        std::string msg;
-        if(!g_wifi.select_network(saved.front().id, msg)) {
-            g_clip_menu.web_msg = msg.empty() ? "WiFi 连接失败" : ("连接失败: " + msg);
-            draw_clip_menu();
-            return;
-        }
-        g_clip_menu.wifi_owned = true;
-        for(int i = 0; i < 20; ++i) {
-            st = g_wifi.status();
-            if(st.connected) break;
-            usleep(150000);
+    ClipWebJob stale;
+    bool reclaim_stale = false;
+    bool spawn = false;
+    bool need_draw = false;
+    {
+        std::lock_guard<std::mutex> lk(g_clip_web_mutex);
+        if(g_clip_web_job.running) {
+            // 复用在途任务:之前按过 Esc 的丢弃意图作废,重新接管结果。
+            g_clip_web_job.want_discard = false;
+        } else if(g_clip_web_job.done && !g_clip_web_job.consumed &&
+                  !g_clip_web_job.want_discard) {
+            // 有效结果还没贴上去,留给下一次 clip_web_poll。
+        } else {
+            // 空闲,或上一个结果已被要求丢弃(可能连了网/起了服务):先回收再重连。
+            if(g_clip_web_job.done && !g_clip_web_job.consumed) {
+                stale = g_clip_web_job;
+                reclaim_stale = true;
+            }
+            g_clip_web_job = ClipWebJob{};
+            g_clip_web_job.running = true;
+            g_clip_web_job.consumed = false;
+            spawn = true;
         }
     }
-    if(!st.connected || st.ip.empty()) {
-        if(g_clip_menu.wifi_owned) {
-            std::string msg;
-            g_wifi.disconnect(msg);
-            g_clip_menu.wifi_owned = false;
-        }
-        g_clip_menu.web_msg = "获取 IP 失败";
-        draw_clip_menu();
-        return;
+    if(reclaim_stale) {
+        if(stale.ok && clip_web_active()) clip_web_stop();
+        if(stale.wifi_owned) wifi_disconnect_async();
     }
-    if(!clip_web_start(80)) {
-        if(g_clip_menu.wifi_owned) {
-            std::string msg;
-            g_wifi.disconnect(msg);
-            g_clip_menu.wifi_owned = false;
+    if(spawn) {
+        try {
+            std::thread(clip_web_connect_worker).detach();
+        } catch(...) {
+            std::lock_guard<std::mutex> lk(g_clip_web_mutex);
+            g_clip_web_job = ClipWebJob{};
+            g_clip_menu.web_msg = "无法启动连接任务";
+            need_draw = true;
         }
-        g_clip_menu.web_msg = "服务启动失败(端口被占用?)";
-        draw_clip_menu();
-        return;
     }
-    g_clip_menu.web_url = "http://" + st.ip + "/";
-    g_clip_menu.web_msg.clear();
-    draw_clip_menu();
+    if(need_draw) draw_clip_menu();
 }
 
 static void clip_menu_open() {
@@ -11615,9 +13048,25 @@ static void sc_add(ShortcutAction action, const char *label, const char *shortcu
 
 static void sc_build() {
     g_sc_count = 0;
+    if(editor_has_selection()) {
+        g_sc_title = "编辑菜单";
+        sc_add(ShortcutAction::Bold, "粗体", "Ctrl+B");
+        sc_add(ShortcutAction::Italic, "斜体", "Ctrl+I");
+        sc_add(ShortcutAction::Underline, "下划线", "Ctrl+U");
+        sc_add(ShortcutAction::Highlight, "高亮", "Ctrl+H");
+        sc_add(ShortcutAction::Code, "代码", "Ctrl+@");
+        sc_add(ShortcutAction::Strike, "删除线", "Ctrl+^");
+        sc_add(ShortcutAction::Link, "链接", "Ctrl+L");
+        sc_add(ShortcutAction::Cut, "剪切", "Ctrl+X");
+        sc_add(ShortcutAction::Copy, "复制", "Ctrl+C");
+        sc_add(ShortcutAction::Paste, "粘贴", "Ctrl+V");
+        sc_add(ShortcutAction::SelectAll, "全选", "Ctrl+A");
+        return;
+    }
+    g_sc_title = "快捷菜单";
     sc_add(ShortcutAction::Save, "保存", "Ctrl+S");
     sc_add(ShortcutAction::Clipboard, "剪贴板", "Alt+V");
-    sc_add(ShortcutAction::Inspiration, "灵感", "Ctrl+I");
+    sc_add(ShortcutAction::Inspiration, "灵感", "Alt+I");
     sc_add(ShortcutAction::Flomo, "发送到 Flomo", "Ctrl+F");
     sc_add(ShortcutAction::Search, "查找/替换", "Ctrl+/");
     sc_add(ShortcutAction::Outline, "大纲目录", "Alt+O");
@@ -11680,7 +13129,7 @@ static void draw_shortcut_menu() {
     }
     const int label_x = inner_x + ui_px(4) + sc_w + ui_px(14);
 
-    menu_text(panel, "快捷菜单", inner_x, pad, inner_w, row_h);
+    menu_text(panel, g_sc_title, inner_x, pad, inner_w, row_h);
     const int list_y = pad + row_h;
     for(int row = 0; row < visible; ++row) {
         const int i = g_sc_scroll + row;
@@ -11766,6 +13215,106 @@ static ShortcutAction shortcut_menu_handle(int key) {
     }
     // 其余按键吞掉,避免菜单开着时触发底层界面的快捷键。
     return ShortcutAction::None;
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// WiFi 电源快捷开关 (F11)
+// ─────────────────────────────────────────────────────────────────────────
+
+struct WifiPopupState {
+    bool active = false;
+    int sel = 0;
+    lv_obj_t *layer = nullptr;
+};
+static WifiPopupState g_wifi_popup;
+
+static void draw_wifi_popup() {
+    overlay_drop(g_wifi_popup.layer);
+    g_wifi_popup.layer = overlay_layer_begin();
+    lv_obj_t *layer = g_wifi_popup.layer;
+
+    const bool on = g_wifi.powered();
+    const bool available = g_wifi.power_control_available();
+    const int lh = ui_line_h();
+    const int row_h = lh + ui_px(4);
+    const int pad = ui_px(10);
+    int panel_w = screen_w() - ui_px(48);
+    if(panel_w > ui_px(460)) panel_w = ui_px(460);
+    const int panel_h = pad * 2 + row_h * 4;
+
+    lv_obj_t *panel = menu_panel(layer, panel_w, panel_h);
+    const int inner_x = pad;
+    const int inner_w = panel_w - pad * 2;
+
+    menu_text(panel, std::string("WiFi 电源（当前：") + (on ? "开" : "关") + "）",
+              inner_x, pad, inner_w, row_h);
+    const char *labels[2] = {"开启 WiFi", "关闭 WiFi"};
+    for(int i = 0; i < 2; ++i) {
+        const int top = pad + row_h * (1 + i);
+        const bool sel = i == g_wifi_popup.sel;
+        if(sel) menu_highlight(panel, ui_px(4), top, panel_w - ui_px(8), row_h);
+        bool is_current = (i == 0) == on;
+        std::string text = labels[i];
+        if(is_current) text += "（当前）";
+        menu_text(panel, text, inner_x, top, inner_w, row_h, sel);
+    }
+    const char *hint = available ? "↑↓ 选择  Enter 应用  Esc 关闭"
+                                 : "此设备不支持 WiFi 电源开关";
+    menu_text(panel, hint, inner_x, panel_h - pad - row_h, inner_w, row_h, false, true);
+}
+
+static void wifi_popup_close() {
+    if(!g_wifi_popup.active) return;
+    g_wifi_popup.active = false;
+    overlay_drop(g_wifi_popup.layer);
+    if(g_editor) update_ime_bar();
+}
+
+static void wifi_popup_open() {
+    if(g_wifi_popup.active) return;
+    g_linux_ime.cancel_composition();
+    g_wifi_popup.active = true;
+    g_wifi_popup.sel = g_wifi.powered() ? 0 : 1;
+    g_wifi_popup.layer = nullptr;
+    draw_wifi_popup();
+}
+
+static void wifi_popup_handle(int key) {
+    if(!g_wifi_popup.active) return;
+    if(key == KEY_UP || key == 'k') {
+        if(g_wifi_popup.sel > 0) --g_wifi_popup.sel;
+        draw_wifi_popup();
+        return;
+    }
+    if(key == KEY_DOWN || key == 'j') {
+        if(g_wifi_popup.sel < 1) ++g_wifi_popup.sel;
+        draw_wifi_popup();
+        return;
+    }
+    if(key == 27 || key == 'q' || key == 'Q' || key == KEY_F11) {
+        wifi_popup_close();
+        return;
+    }
+    if(key == '\n' || key == '\r') {
+        const bool want_on = g_wifi_popup.sel == 0;
+        const bool cur_on = g_wifi.powered();
+        std::string message;
+        if(want_on != cur_on || !g_wifi.power_control_available()) {
+            if(!g_wifi.power_control_available())
+                message = "此设备不支持 WiFi 电源开关";
+            else if(wifi_power_start(want_on))
+                message = want_on ? "正在开启 WiFi..." : "正在关闭 WiFi...";
+            else
+                message = "WiFi 电源切换中，请稍候";
+        } else {
+            message = cur_on ? "WiFi 已开启" : "WiFi 已关闭";
+        }
+        wifi_popup_close();
+        if(g_screen == Screen::Settings) render();
+        set_status(message);
+        return;
+    }
+    // 其余按键吞掉,避免浮窗开着时触发底层界面的快捷键。
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -11883,7 +13432,7 @@ static void editor_toc_draw() {
             lv_obj_t *lbl = label_raw(panel, d.text, x, row_top, w, row_h);
             lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
             lv_obj_set_style_text_font(lbl, hfont, 0);
-            lv_obj_set_style_text_color(lbl, sel ? g_theme.bg : md_heading_color(), 0);
+            lv_obj_set_style_text_color(lbl, sel ? g_theme.bg : md_heading_color_for(level), 0);
             lv_obj_remove_flag(lbl, LV_OBJ_FLAG_SCROLLABLE);
         }
         // 列表放不下时右侧画滚动条,提示还有被裁掉的项。
@@ -12012,7 +13561,7 @@ static void handle_key(int key) {
         switch(act) {
         case ShortcutAction::Save: handle_key(0x13); break;
         case ShortcutAction::Clipboard: handle_key(KEY_WIN_V); break;
-        case ShortcutAction::Inspiration: handle_key(KEY_CTRL_I); break;
+        case ShortcutAction::Inspiration: handle_key(KEY_ALT_I); break;
         case ShortcutAction::Flomo: handle_key(0x06); break;
         case ShortcutAction::Search: handle_key(KEY_SEARCH); break;
         case ShortcutAction::Outline: handle_key(KEY_TOC); break;
@@ -12025,11 +13574,25 @@ static void handle_key(int key) {
         case ShortcutAction::Exit: handle_key(0x11); break;
         case ShortcutAction::AiChat: handle_key(0x17); break;
         case ShortcutAction::Weather: start_weather_fetch(false); break;
+        case ShortcutAction::Bold: handle_key(0x02); break;
+        case ShortcutAction::Italic: handle_key(KEY_CTRL_I); break;
+        case ShortcutAction::Underline: handle_key(0x15); break;
+        case ShortcutAction::Highlight: handle_key(KEY_CTRL_H); break;
+        case ShortcutAction::Code: handle_key(KEY_INLINE_CODE); break;
+        case ShortcutAction::Strike: handle_key(KEY_STRIKE); break;
+        case ShortcutAction::Link: handle_key(0x0C); break;
+        case ShortcutAction::Cut: handle_key(0x18); break;
+        case ShortcutAction::Copy: handle_key(0x03); break;
+        case ShortcutAction::Paste: handle_key(0x16); break;
+        case ShortcutAction::SelectAll: handle_key(0x01); break;
         case ShortcutAction::None: break;
         }
         return;
     }
+    if(g_wifi_popup.active) { wifi_popup_handle(key); return; }
     if(key == 0x11) { quit_begin(); return; }
+    // F11(半角/全角)是 WiFi 电源快捷开关。
+    if(key == KEY_F11) { wifi_popup_open(); return; }
     // 大纲目录是模态浮层:开着时所有按键归它,别让全局快捷键(剪贴板/灵感/输入法)
     // 在浮层下面改状态。Ctrl+Q 已在上一步放行。
     if(g_screen == Screen::Editor && g_toc.active) { handle_editor(key); return; }
@@ -12055,7 +13618,7 @@ static void handle_key(int key) {
         if(key == 27) { backlight_osd_hide(); return; }
         backlight_osd_hide();
     }
-    // Ctrl+Shift 轻点:只有 fcitx5 后端认(切 rime 方案),内置后端返回 false,不动。
+    // Ctrl+Shift 轻点:fcitx5 与 rime 直连后端认(切 rime 方案),内置后端返回 false,不动。
     if(key == KEY_IM_SWITCH) {
         if(g_linux_ime.switch_schema()) update_ime_bar();
         return;
@@ -12082,27 +13645,9 @@ static void handle_key(int key) {
         return;
     }
     if(g_screen == Screen::AiChat) { ai_chat_key(key); return; }
-    if(key == KEY_HELP && g_screen != Screen::Editor) {
-        if(g_screen == Screen::Help) { g_screen = g_prev_screen; }
-        else { g_help_scroll = 0; g_screen = Screen::Help; }
-        render();
-        return;
-    }
-    if(g_screen == Screen::Help) {
-        // 帮助正文是可滚动的:方向键/j k 逐行、PgUp/PgDn 翻页、Home/End 到顶底。
-        const int lh = ui_line_h();
-        if(key == KEY_HELP || key == 'q' || key == 27) { goto_screen(g_prev_screen); return; }
-        if(key == KEY_DOWN || key == 'j') g_help_scroll += lh;
-        else if(key == KEY_UP || key == 'k') { g_help_scroll -= lh; if(g_help_scroll < 0) g_help_scroll = 0; }
-        else if(key == KEY_PAGE_DOWN) g_help_scroll += lh * 10;
-        else if(key == KEY_PAGE_UP) { g_help_scroll -= lh * 10; if(g_help_scroll < 0) g_help_scroll = 0; }
-        else if(key == KEY_HOME) g_help_scroll = 0;
-        else if(key == KEY_END) g_help_scroll = 1 << 30;  // render 里按内容夹紧
-        else return;
-        render();
-        return;
-    }
-    if(key == KEY_CTRL_I) { goto_screen(Screen::Inspiration); return; }
+    if(key == KEY_HELP && g_screen != Screen::Editor) { g_screen = g_screen == Screen::Help ? g_prev_screen : Screen::Help; render(); return; }
+    if(g_screen == Screen::Help) { handle_help(key); return; }
+    if(key == KEY_ALT_I) { goto_screen(Screen::Inspiration); return; }
     switch(g_screen) {
     case Screen::Main: handle_main(key); break;
     case Screen::Editor: handle_editor(key); break;
@@ -12150,9 +13695,69 @@ static voice_overlay::Style app_voice_style() {
     return st;
 }
 
+// 屏幕是这台机器最大的耗电项:背光 50% 加上 LCD 控制器持续扫描。
+// 空闲 30s 压到 20%,120s 关背光并 FBIOBLANK;任意按键立即恢复。
+// 只接管自己调暗/关掉的情况,用户手动关的背光(backlight_is_off)不动。
+static constexpr uint32_t kIdleDimMs = 30000;
+static constexpr uint32_t kIdleOffMs = 120000;
+static constexpr int kIdleDimPercent = 20;
+
+static uint32_t g_idle_last_input_ms = 0;
+static int g_idle_saved_pct = 0;  // >0: 已进入空闲,唤醒时恢复到这个亮度
+static bool g_idle_screen_off = false;
+
+static bool fb_blank_set(bool blank) {
+    static int fd = -1;
+    if(fd < 0) {
+        const char *path = getenv("PJOURNAL_FB");
+        if(!path || !*path) path = "/dev/fb0";
+        fd = open(path, O_RDWR | O_CLOEXEC);
+    }
+    if(fd < 0) return false;
+    return ioctl(fd, FBIOBLANK, blank ? FB_BLANK_NORMAL : FB_BLANK_UNBLANK) == 0;
+}
+
+static void idle_wake() {
+    if(g_idle_screen_off) {
+        // FBIOBLANK 只停/恢复 LCD 输出,帧缓冲里的画面还在,不用全屏重绘。
+        // 重绘会在背光亮起后分条带写回 fb,armv7 上能看到一闪。
+        fb_blank_set(false);
+        g_idle_screen_off = false;
+    }
+    if(g_idle_saved_pct > 0) {
+        const int pct = g_idle_saved_pct;
+        g_idle_saved_pct = 0;
+        backlight_set_percent(pct);
+    }
+}
+
+static void idle_note_input() {
+    idle_wake();
+    g_idle_last_input_ms = lv_tick_get();
+}
+
+static void idle_process() {
+    if(!backlight_available() || backlight_is_off()) return;
+    const uint32_t now = lv_tick_get();
+    if(g_idle_last_input_ms == 0) { g_idle_last_input_ms = now; return; }
+    const uint32_t idle = now - g_idle_last_input_ms;
+
+    if(g_idle_saved_pct == 0 && idle >= kIdleDimMs) {
+        int cur = backlight_current_percent();
+        g_idle_saved_pct = cur > 0 ? cur : kIdleDimPercent;
+        if(cur > kIdleDimPercent) backlight_set_percent(kIdleDimPercent);
+    }
+    if(!g_idle_screen_off && g_idle_saved_pct > 0 && idle >= kIdleOffMs) {
+        if(!backlight_is_off()) backlight_toggle_power();
+        fb_blank_set(true);
+        g_idle_screen_off = true;
+    }
+}
+
 extern "C" void app_ui_handle_key(int key) {
     // 小智浮层贴在屏幕最上面,返回键先收它(会话在 daemon 那边照跑)。
     if(voice_overlay::handle_key(key)) return;
+    idle_note_input();
     handle_key(key);
 }
 
@@ -12220,6 +13825,12 @@ void app_ui_return_to_main() {
     goto_screen(Screen::Main);
 }
 
+// 按键由输入线程写 eventfd 唤醒,主循环平时可以睡久一点:没有非要 5ms 一次的活,
+// 100ms 够了(按键会立即叫醒),搜索扫描/状态刷新都是按时间戳判断,不受轮询间隔影响。
+int app_ui_poll_interval_ms() {
+    return 100;
+}
+
 void app_ui_tick() {
     // 告诉小智语音服务「现在光标在不在输入框里」:在,长按空格就归这里的录音转文字;
     // 不在,那个长按才让它接管。放最前面是因为嗓子眼上——界面切到编辑区之后,用户可能
@@ -12269,10 +13880,21 @@ void app_ui_tick() {
         set_status(voice_bar_text);
         voice_bar_applied = voice_bar_text;
     }
+    // 网络剪贴板的 WiFi 连接在后台线程跑;结果在这里回主线程(菜单开着时也要跑)。
+    clip_web_poll();
+    // 空闲暗屏/关屏也要在菜单盖着时继续计时。
+    idle_process();
+    // 浮层菜单开着时,底层界面不能继续 tick —— 它们可能重建 root,
+    // 把盖在上面的菜单层一起删掉。菜单自己按按键事件重绘,不需要帧定时。
+    if(g_clip_menu.active || g_sc_active || g_wifi_popup.active) return;
+    // WiFi 管理页/电源开关的后台任务;放在浮层return之后,render 不会砸掉浮层。
+    wifi_poll();
     // AI 聊天:后台请求跑完的结果回到主线程再贴进浮窗(浮窗已关就丢弃)。
     ai_chat_poll();
     // 模板日记的天气请求同理。
     weather_poll();
+    // 其它后台一次性任务(WebDAV 同步)。
+    sync_poll();
     // 全文搜索逐批推进:每 ~30ms 处理一小批,进度写进状态栏;跑完再重绘结果。
     if(g_screen == Screen::Browser && g_browser.scanActive) {
         uint32_t tick = lv_tick_get();
@@ -12297,10 +13919,16 @@ void app_ui_tick() {
         // 但日历标题/格子/统计不会自己变,得整屏重画一次。
         if(local_ymd() != g_main_ymd) {
             render();
-            next_main_status_ms = tick + 30000;
-        } else if(next_main_status_ms == 0 || (int32_t)(tick - next_main_status_ms) >= 0) {
-            set_status(main_status_text());
-            next_main_status_ms = tick + 30000;
+            next_main_status_ms = 0;
+            return;
+        }
+        if(next_main_status_ms == 0 || (int32_t)(tick - next_main_status_ms) >= 0) {
+            // 和当前标签文本相同就不重绘,让 5 秒一次的刷新不产生多余的重排。
+            // 用标签实际文本比较,临时提示被状态栏覆盖后还能照常恢复。
+            std::string s = main_status_text();
+            const char *cur = lv_label_get_text(g_status);
+            if(!cur || s != cur) set_status(s);
+            next_main_status_ms = tick + 5000;
         }
     }
     if(g_screen != Screen::Editor || !g_editor) return;
@@ -12319,8 +13947,12 @@ void app_ui_tick() {
 
     std::string body = lv_textarea_get_text(g_editor);
     if(body.empty() || !utf8_valid(body)) return;
-    std::string key = body + "\n" + g_edit_file + "\n" + g_prompt;
-    size_t h = std::hash<std::string>{}(key);
+    // 增量算哈希,别为了比对再拼一份 body + 文件名的临时串。
+    size_t h = fnv1a_append(fnv1a_init(), body.data(), body.size());
+    h = fnv1a_append(h, "\n", 1);
+    h = fnv1a_append(h, g_edit_file.data(), g_edit_file.size());
+    h = fnv1a_append(h, "\n", 1);
+    h = fnv1a_append(h, g_prompt.data(), g_prompt.size());
     if(h == g_last_recovery_hash) return;
 
     if(g_settings.auto_save()) {

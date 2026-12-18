@@ -62,5 +62,6 @@ set(CMAKE_CXX_FLAGS_INIT "${_common} -nostdinc++ \
 # -static 放在这里而不是只靠 BILI_STATIC:CMake 探编译器 ABI 时那几次
 # try_compile 不经过我们的 target,而 sysroot 里只有 .a,不静态就会
 # "unable to find library -lstdc++ / -lgcc_s"。
-set(BILI_STATIC ON CACHE BOOL "" FORCE)
-set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld -static -static-libgcc -static-libstdc++")
+set(BILI_STATIC OFF CACHE BOOL "" FORCE)
+# 输入法直连 librime(共享库),产物必须动态链接 —— 不再加 -static。
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld")

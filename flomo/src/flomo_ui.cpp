@@ -413,6 +413,7 @@ static bool g_shouldQuit = false;
 
 static lv_obj_t *g_ta = nullptr;           // 当前输入界面的 textarea
 static lv_obj_t *g_detail_body = nullptr;  // 详情正文的可滚容器
+static int g_detail_line_h = 0;            // 详情正文字体的行高(方向键步长)
 
 // 浮层句柄。它们的实现分散在后面各自的章节里,但 render() 要清指针、hide_modal() 要
 // 删对象,所以统一定义在这里。
@@ -1361,6 +1362,10 @@ static void draw_detail() {
     lv_obj_t *body = label_raw(g_detail_body, m->contentText, 0, 0, screen_w() - 16 - 28);
     lv_obj_set_style_text_color(body, g_theme.fg, 0);
     if(g_editor_font) lv_obj_set_style_text_font(body, g_editor_font, 0);
+    const lv_font_t *bf = g_editor_font ? g_editor_font : LV_FONT_DEFAULT;
+    g_detail_line_h = lv_font_get_line_height(bf) +
+                      (int)lv_obj_get_style_text_line_space(body, 0);
+    if(g_detail_line_h < 12) g_detail_line_h = 12;
 }
 
 static void draw_edit() {
@@ -1739,6 +1744,7 @@ static void render() {
     g_status_right = nullptr;
     g_ta = nullptr;
     g_detail_body = nullptr;
+    g_detail_line_h = 0;
     g_ime_bar = nullptr;
     g_ime_head = nullptr;
     g_ime_cands = nullptr;
@@ -2004,9 +2010,23 @@ static void move_sel_page(int dir) {
     move_sel(dir * per);
 }
 
+// delta > 0 向下滚(看后面的内容),delta < 0 向上滚。
 static void scroll_detail(int delta) {
     if(!g_detail_body) return;
-    lv_obj_scroll_by(g_detail_body, 0, delta, LV_ANIM_OFF);
+    // 必须用 bounded 版本:scroll_by 不夹边界,按过头会把内容整段滚出视口。
+    // LVGL 的 dy 正值是把内容往下移(向上滚),所以这里取反。
+    lv_obj_scroll_by_bounded(g_detail_body, 0, -delta, LV_ANIM_OFF);
+}
+
+static void detail_scroll_to(int y) {
+    if(!g_detail_body) return;
+    lv_obj_scroll_to_y(g_detail_body, y, LV_ANIM_OFF);
+}
+
+static int detail_page_h() {
+    if(!g_detail_body) return 0;
+    int h = (int)lv_obj_get_content_height(g_detail_body);
+    return h > 0 ? h : 0;
 }
 
 static void request_sync(const char *label) {
@@ -2274,12 +2294,16 @@ static void handle_view_key(int key) {
     // 列表 / 详情 / 帮助
     if(g_app.view == View::Detail) {
         switch(key) {
-        case KEY_UP: case 'k': scroll_detail(-ui_line_h()); return;
-        case KEY_DOWN: case 'j': scroll_detail(ui_line_h()); return;
-        case KEY_PAGE_UP: scroll_detail(-(chrome_bottom() - content_top())); return;
-        case KEY_PAGE_DOWN: scroll_detail(chrome_bottom() - content_top()); return;
-        case KEY_HOME: scroll_detail(-100000); return;
-        case KEY_END: scroll_detail(100000); return;
+        case KEY_UP: case 'k':
+            scroll_detail(-(g_detail_line_h > 0 ? g_detail_line_h : ui_line_h()));
+            return;
+        case KEY_DOWN: case 'j':
+            scroll_detail(g_detail_line_h > 0 ? g_detail_line_h : ui_line_h());
+            return;
+        case KEY_PAGE_UP: scroll_detail(-detail_page_h()); return;
+        case KEY_PAGE_DOWN: scroll_detail(detail_page_h()); return;
+        case KEY_HOME: detail_scroll_to(0); return;
+        case KEY_END: detail_scroll_to(100000); return;
         case 'e': case 'E':
             if(!g_app.filtered.empty())
                 start_edit(g_app.memos[g_app.filtered[g_app.selected]].slug);

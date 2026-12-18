@@ -192,10 +192,9 @@ if(READER_FCITX5)
     # 里还躺着一份**同名不同值**的 key_codes.h)。改动那一处的顺序前先看一眼
     # build.ninja 里 ui_edit.cpp.o 那行的 -I 次序。
     target_compile_definitions(typix-reader PRIVATE READER_HAS_FCITX5)
-endif()
-
-if(READER_STATIC)
-    target_link_options(typix-reader PRIVATE -static -static-libgcc -static-libstdc++)
+    # 进程内 librime(「rime直连」)。直连只能链设备上的共享库,所以产物改成动态链接。
+    include(${PJOURNAL_SRC}/cmake/typix_rime.cmake)
+    typix_enable_direct_rime(typix-reader)
 endif()
 
 # --- 主机侧测试 -------------------------------------------------------------

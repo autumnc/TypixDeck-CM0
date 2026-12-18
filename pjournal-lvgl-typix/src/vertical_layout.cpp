@@ -8,6 +8,13 @@ static bool vt_is_fence(const std::string &line) {
     return line.compare(lead, 3, "```") == 0 || line.compare(lead, 3, "~~~") == 0;
 }
 
+// 段落之间的空行(只含空白):竖排要多让出一列,分段才看得出来。
+static bool vt_blank(const std::string &line) {
+    for(unsigned char c : line)
+        if(c != ' ' && c != '\t' && c != '\r') return false;
+    return true;
+}
+
 static void vt_code_flags(const std::vector<std::string> &lines, std::vector<char> &in_code) {
     in_code.assign(lines.size(), 0);
     bool code = false;
@@ -89,7 +96,8 @@ std::vector<char> vertical_fold_hidden(const std::vector<std::string> &lines,
 VerticalData build_vertical_data(const std::vector<std::string> &lines, int rows_per_col,
                                  const std::vector<char> *hidden_lines, bool md_on,
                                  const std::set<int> *folded,
-                                 int cursor_line, int cursor_byte) {
+                                 int cursor_line, int cursor_byte,
+                                 bool first_line_indent) {
     VerticalData data;
     data.cells.resize(lines.size());
     if(rows_per_col < 1) rows_per_col = 1;
@@ -109,8 +117,9 @@ VerticalData build_vertical_data(const std::vector<std::string> &lines, int rows
             MdRender r = md_build_line(line, in_code[li] != 0, caret_here ? cursor_byte : -1);
             bool folded_here = folded && folded->count((int)li) > 0;
             VerticalCellKind kind = r.heading ? VerticalCellKind::Heading
-                                             : (r.muted ? VerticalCellKind::Muted
-                                                        : VerticalCellKind::Normal);
+                                   : r.quote ? VerticalCellKind::Quote
+                                   : r.muted ? VerticalCellKind::Muted
+                                             : VerticalCellKind::Normal;
             int lead = 0;
             while(lead < (int)line.size() && line[lead] == ' ') lead++;
 
@@ -118,6 +127,14 @@ VerticalData build_vertical_data(const std::vector<std::string> &lines, int rows
                 // 水平线/围栏行:原样字符竖排,样式弱化
                 vt_append_raw(line, 0, VerticalCellKind::Rule, cs);
             } else {
+                // 首行缩进:纯段落列首补两个全角空格格;空行且光标停在这里时也补,
+                // 光标落点才会和输入第一字后对齐。空格格的字节区间收在行首 (0,0),
+                // 这样 vertical_cell_row(cells, 0) 会越过缩进,把光标放在文字起点。
+                if(first_line_indent && !r.heading && !r.muted && r.prefix_bytes == 0 &&
+                   !in_code[li] && (!line.empty() || caret_here)) {
+                    for(int k = 0; k < 2; ++k)
+                        cs.push_back({0, 0, "\xe3\x80\x80", kind, false, MdStyle {}});
+                }
                 // 列表/引用的前导空格占空白格,保住缩进;块标记本身也归这一段。
                 // 光标停在标记里时前缀就是原文(含缩进),不再另排缩进格;
                 // 列表层级与引用右移的那格已经折算进前缀了,也不能再补一遍。
@@ -145,6 +162,8 @@ VerticalData build_vertical_data(const std::vector<std::string> &lines, int rows
                     for(const char *g : {" ", "[", "+", "]"})
                         cs.push_back({lead, r.body_off, g, kind, true, hst});
                 }
+                if(r.heading)
+                    for(auto &c : cs) c.headingLevel = r.level;
             }
         }
 
@@ -158,6 +177,8 @@ VerticalData build_vertical_data(const std::vector<std::string> &lines, int rows
             ++row;
         }
         data.cols.push_back({(int)li, start, (int)cs.size()});
+        // 段落空行多占一列,否则竖排里两段之间只隔一列,看着像同一段
+        if(md_on && !in_code[li] && vt_blank(line)) data.cols.push_back({(int)li, 0, 0});
     }
     if(data.cols.empty()) data.cols.push_back({0, 0, 0});
     return data;

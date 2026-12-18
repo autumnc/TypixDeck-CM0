@@ -1,5 +1,13 @@
 #pragma once
 
+#ifdef PJOURNAL_TYPIX_IME_DIRECT_RIME
+#include "rime_ime.h"
+// 其他 app 的调用点都写 typix_ime() / TypixIme;直连模式下直接把这些名字
+// 指到进程内的 RimeIme,app 源码一行不用改。
+using TypixIme = RimeIme;
+inline TypixIme &typix_ime() { return rime_ime(); }
+#else
+
 #include "typix_ime_channel.h"
 #include "typix_ime_proto.h"
 
@@ -97,3 +105,5 @@ private:
 };
 
 TypixIme &typix_ime();
+
+#endif  // PJOURNAL_TYPIX_IME_DIRECT_RIME

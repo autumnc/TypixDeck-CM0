@@ -18,6 +18,7 @@
 #include <mutex>
 #include <poll.h>
 #include <string>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <thread>
@@ -46,6 +47,8 @@ static constexpr int APP_KEY_LSHIFT_TAP = 0x8D;
 static constexpr int APP_KEY_HOME = 0x8E;
 static constexpr int APP_KEY_END = 0x8F;
 static constexpr int APP_KEY_FILE_BASE = 0x90;
+static constexpr int APP_KEY_UNORDERED_LIST = 0x9A;  // Ctrl+-:下一行插入无序列表
+static constexpr int APP_KEY_ORDERED_LIST = 0x9B;    // Ctrl+0:插入有序列表
 static constexpr int APP_KEY_PAGE_UP = 0xA0;
 static constexpr int APP_KEY_PAGE_DOWN = 0xA1;
 static constexpr int APP_KEY_SEARCH = 0xA2;
@@ -67,6 +70,12 @@ static constexpr int APP_KEY_CTRL_H = 0xAF;  // Ctrl+H:显示/隐藏 AI 会话�
 static constexpr int APP_KEY_ALT_W = 0xB6;   // Alt+W:模板日记取天气
 static constexpr int APP_KEY_MD_TOGGLE = 0xB7;  // Ctrl+M:开关 Markdown 实时渲染
 static constexpr int APP_KEY_TOC = 0xB8;        // Alt+O:大纲目录(TOC)
+static constexpr int APP_KEY_F11 = 0xB9;           // F11:WiFi 电源快捷开关
+static constexpr int APP_KEY_ALT_I = 0xBA;         // Alt+I:打开灵感面板
+static constexpr int APP_KEY_ALT_Z = 0xBB;         // Alt+Z:折叠/展开标题
+static constexpr int APP_KEY_INLINE_CODE = 0xBC;   // Ctrl+@:选中文字代码化
+static constexpr int APP_KEY_STRIKE = 0xBD;        // Ctrl+^:选中文字加删除线
+static constexpr int APP_KEY_HEADING_BASE = 0xC0;  // Ctrl+1..6:当前行设为 1..6 级标题
 // 修饰键单击(与 include/key_codes.h 的 KEY_MOD_TAP_* 一致):输入法拿它当字母选字键
 static constexpr int APP_KEY_MOD_TAP_LCTRL = 0xB0;
 static constexpr int APP_KEY_MOD_TAP_LGUI = 0xB1;
@@ -125,6 +134,8 @@ static std::atomic<bool> g_ctrl_held{false};
 static std::atomic<bool> g_alt_held{false};   // Alt/Win 组合键在 tty 那头变成 ESC 前缀,靠这里补
 static std::atomic<bool> g_gui_held{false};
 static std::atomic<bool> g_modifier_tap_live{false};
+// 按住 Ctrl 时最近按下/按着的原始键码:用来分辨 tty 字节撞车的组合(Ctrl+3 的 ESC)。
+static std::atomic<int> g_ctrl_last_key{0};
 
 // 长按转符号要在两个线程之间对表。控制台线程(console_input_thread)只拿得到键表
 // 翻译后的字节,分不出「敲一下」和「按住不放」;键盘那一路(console_modifier_thread
@@ -185,13 +196,16 @@ static bool console_byte_swallowed(uint8_t ch) {
     // put_queue(13)。所以「按着 Ctrl 时来的这个换行」只能在字节这一侧吞掉,含 Ctrl 的
     // 那个组合由 console_modifier_thread 从 evdev 补发 APP_KEY_CTRL_ENTER。
     if(g_ctrl_held.load() && ch == '\r') return true;
-    // Ctrl+H/Ctrl+J 的 tty 字节是 0x08/0x0A,会撞退格/回车;真正的组合键由
-    // console_modifier_thread 补发专用码(见下),这里的重复字节丢掉。
-    if(g_ctrl_held.load() && (ch == 0x08 || ch == 0x0A)) return true;
+    // Ctrl+H/Ctrl+I/Ctrl+J 的 tty 字节是 0x08/0x09/0x0A,会撞退格/Tab/回车;
+    // 真正的组合键由 console_modifier_thread 补发专用码(见下),这里的重复字节丢掉。
+    if(g_ctrl_held.load() && (ch == 0x08 || ch == 0x09 || ch == 0x0A)) return true;
+    // Ctrl+4/5/6 的 tty 字节是 0x1c/0x1d/0x1f;真正的标题切换由修饰键线程按原始键码补发。
+    if(g_ctrl_held.load() && (ch == 0x1c || ch == 0x1d || ch == 0x1f)) return true;
     // Alt+W/Alt+V/Alt+O:tty 可能只翻译出裸 'w'/'v'/'o',真正的事件由 console_modifier_thread
     // 从 evdev 补发(见下),这里的重复字符丢掉。
     if((g_alt_held.load() || g_gui_held.load()) &&
-       (ch == 'v' || ch == 'V' || ch == 'w' || ch == 'W' || ch == 'o' || ch == 'O'))
+       (ch == 'v' || ch == 'V' || ch == 'w' || ch == 'W' || ch == 'o' || ch == 'O' ||
+        ch == 'i' || ch == 'I' || ch == 'z' || ch == 'Z'))
         return true;
     if(!g_modifier_tap_live.load() || !g_shift_held.load()) return false;
     if(ch == ' ') return true;
@@ -256,17 +270,26 @@ static int map_key(int code, const InputState &st) {
     if(st.alt && code == KEY_V) return APP_KEY_WIN_V;
     if(st.alt && code == KEY_W) return APP_KEY_ALT_W;  // Alt+W:模板日记取天气
     if(st.alt && code == KEY_O) return APP_KEY_TOC;    // Alt+O:大纲目录
+    if(st.alt && code == KEY_I) return APP_KEY_ALT_I;  // Alt+I:灵感面板
+    if(st.alt && code == KEY_Z) return APP_KEY_ALT_Z;  // Alt+Z:折叠/展开标题
     if(st.ctrl) {
+        // Ctrl+@/^ 优先于 Ctrl+数字:美式键位用 Shift+2/6,设备键位 @/^ 占 KEY_LEFTBRACE/KEY_EQUAL
+        if((code == KEY_2 && st.shift) || code == KEY_LEFTBRACE) return APP_KEY_INLINE_CODE;
+        if((code == KEY_6 && st.shift) || code == KEY_EQUAL) return APP_KEY_STRIKE;
+        if(code >= KEY_1 && code <= KEY_6) return APP_KEY_HEADING_BASE + (code - KEY_1);
         if(code == KEY_HOME) return APP_KEY_PAGE_UP;
         if(code == KEY_END) return APP_KEY_PAGE_DOWN;
         if(code == KEY_SPACE) return APP_KEY_IME_TOGGLE;
+        if(code == KEY_0) return APP_KEY_ORDERED_LIST;
         if(code == KEY_ENTER) return APP_KEY_CTRL_ENTER;
         if(code == KEY_I) return APP_KEY_CTRL_I;
         if(code == KEY_J) return APP_KEY_CTRL_J;  // 撞 Enter 的 0x0A,给专用码
         if(code == KEY_H) return APP_KEY_CTRL_H;  // 撞退格的 0x08,给专用码
         if(code == KEY_M) return APP_KEY_MD_TOGGLE;  // Ctrl+M:开关 Markdown 渲染
         if(code == KEY_SLASH) return APP_KEY_SEARCH;
-        if(code == KEY_MINUS) return APP_KEY_FULLWIDTH_TOGGLE;
+        if(code == KEY_MINUS) return APP_KEY_UNORDERED_LIST;
+        // menu 键(KEY_LEFTMETA)已不再译成 PageUp;PageUp 改成 Ctrl+PageDown。
+        if(code == KEY_PAGEDOWN) return APP_KEY_PAGE_UP;
         if(code == KEY_F) return st.shift ? APP_KEY_TRAD_TOGGLE : 0x06;
         if(code == KEY_Z) return st.shift ? APP_KEY_REDO : 0x1A;
         if(code == KEY_QUESTION || (st.shift && code == KEY_SLASH)) return APP_KEY_HELP;
@@ -277,6 +300,7 @@ static int map_key(int code, const InputState &st) {
     // 真键盘的 F 键由 tty 送出字符串序列(见 parse_csi_key),这里覆盖 PJOURNAL_INPUT 那条纯 evdev 路。
     if(!st.ctrl && !st.alt && code >= KEY_F1 && code <= KEY_F10)
         return APP_KEY_FILE_BASE + fkey_file_slot(code - KEY_F1 + 1);
+    if(!st.ctrl && !st.alt && code == KEY_F11) return APP_KEY_F11;
     switch(code) {
     case KEY_UP: return st.shift ? APP_KEY_SHIFT_UP : APP_KEY_UP;
     case KEY_DOWN: return st.shift ? APP_KEY_SHIFT_DOWN : APP_KEY_DOWN;
@@ -321,6 +345,28 @@ static void dispatch_key_async(void *p) {
     app_ui_handle_key(key);
 }
 
+// 输入线程 → 主循环的唤醒通道。主循环平时睡到下一个 LVGL timer 或最长轮询
+// 间隔,按键排队后写一下 eventfd 让它立刻醒来跑 lv_timer_handler。
+static int g_wake_fd = -1;
+static std::once_flag g_wake_once;
+
+static int wake_fd() {
+    std::call_once(g_wake_once, [] {
+        const int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if(fd >= 0) g_wake_fd = fd;
+    });
+    return g_wake_fd;
+}
+
+static void wake_main() {
+    const int fd = wake_fd();
+    if(fd < 0) return;
+    const uint64_t one = 1;
+    // EAGAIN:计数还没被消费,已经够唤醒一次,不用再写。
+    ssize_t w = write(fd, &one, sizeof one);
+    (void)w;
+}
+
 static void dispatch_key(int key) {
     if(!key) return;
     // 这里跑在输入线程上,而 lv_async_call → lv_timer_create → lv_ll_ins_head 是往
@@ -331,6 +377,23 @@ static void dispatch_key(int key) {
     lv_lock();
     lv_async_call(dispatch_key_async, (void *)(intptr_t)key);
     lv_unlock();
+    wake_main();
+}
+
+void linux_input_wait(int timeout_ms) {
+    const int fd = wake_fd();
+    if(fd < 0) {
+        if(timeout_ms > 0) usleep((useconds_t)timeout_ms * 1000);
+        return;
+    }
+    struct pollfd p {};
+    p.fd = fd;
+    p.events = POLLIN;
+    const int pr = poll(&p, 1, timeout_ms);
+    if(pr > 0) {
+        uint64_t v;
+        while(read(fd, &v, sizeof v) > 0) {}
+    }
 }
 
 // 长按转符号要「先退格抹掉按下时打出去的那个字符,再打符号」,两步得按顺序落到位。
@@ -349,6 +412,7 @@ static void dispatch_hold_symbol(int sym) {
     lv_lock();
     lv_async_call(dispatch_hold_symbol_async, (void *)(intptr_t)sym);
     lv_unlock();
+    wake_main();
 }
 
 // 空格长按推说。退格和开录都放到 app_ui 那侧做:那儿才知道当前是不是在编辑器里,
@@ -360,6 +424,7 @@ static void dispatch_voice_start() {
     lv_lock();
     lv_async_call(dispatch_voice_start_async, nullptr);
     lv_unlock();
+    wake_main();
 }
 
 static void dispatch_voice_end_async(void *) { app_ui_voice_hold_end(); }
@@ -368,6 +433,7 @@ static void dispatch_voice_end() {
     lv_lock();
     lv_async_call(dispatch_voice_end_async, nullptr);
     lv_unlock();
+    wake_main();
 }
 
 static bool read_byte(int fd, uint8_t &ch) {
@@ -383,7 +449,9 @@ static int parse_csi_key(const std::string &seq) {
     if(seq == "[H" || seq == "[1~") return APP_KEY_HOME;
     if(seq == "[F" || seq == "[4~") return APP_KEY_END;
     if(seq == "[5~") return APP_KEY_PAGE_UP;
-    if(seq == "[6~") return APP_KEY_PAGE_DOWN;
+    // Ctrl+PageDown = PageUp。设备键表把这一组合直译成 0xA0(见 dm200_console.map),
+    // 这里覆盖外接键盘:tty 仍然只发 [6~,按住 Ctrl 的原始事件由修饰键线程记录。
+    if(seq == "[6~") return g_ctrl_held.load() ? APP_KEY_PAGE_UP : APP_KEY_PAGE_DOWN;
     // 控制台键表里 Home/End 的 ctrl 组合是空的(见 dumpkeys 的 keycode 102/107),
     // 正常收不到这种序列;留着是防某些键表给 Ctrl+Home/End 单发带修饰的序列。
     if(seq == "[1;5H" || seq == "[1;5~") return APP_KEY_PAGE_UP;
@@ -395,11 +463,15 @@ static int parse_csi_key(const std::string &seq) {
     if(seq == "[1;2D") return APP_KEY_SHIFT_LEFT;
     // F 键:keymap 把 F1-F5 定成 \033[[A..\033[[E,F6-F10 定成 \033[17~..\033[21~。
     // 不认的话会掉进下面的 fallback 变成裸 Esc(在主页上等于打开设置)。
-    if(seq.size() == 3 && seq[0] == '[' && seq[1] == '[' && seq[2] >= 'A' && seq[2] <= 'E')
-        return APP_KEY_FILE_BASE + fkey_file_slot(seq[2] - 'A' + 1);
+    if(seq.size() == 3 && seq[0] == '[' && seq[1] == '[' && seq[2] >= 'A' && seq[2] <= 'E') {
+        int slot = seq[2] - 'A' + 1;
+        return APP_KEY_FILE_BASE + fkey_file_slot(slot);
+    }
+    if(seq == "[23~") return APP_KEY_F11;
     if(seq.size() >= 3 && seq[0] == '[' && seq.back() == '~') {
         int n = atoi(seq.c_str() + 1);
-        if(n >= 17 && n <= 21) return APP_KEY_FILE_BASE + fkey_file_slot(n - 17 + 6);
+        if(n >= 17 && n <= 21)
+            return APP_KEY_FILE_BASE + fkey_file_slot(n - 17 + 6);
     }
     // 顶排 ✕:键表里 keycode 114 = F14,字符串 \033[26~;它旁边的静音键 kc 113 = F13 是
     // \033[25~。上面没一条认得它们,会掉进 fallback 变成裸 Esc。可这两颗 Consumer 键的
@@ -462,14 +534,35 @@ static void console_input_thread() {
         uint8_t ch = 0;
         ssize_t n = read(fd, &ch, 1);
         if(n != 1) {
-            usleep(5000);
+            // 没有按键时阻塞等,别 5ms 空转:空闲时这就是每秒 200 次唤醒。
+            // 有被长按判定压着的字节时按剩余时间醒,别误了它。
+            struct pollfd p {};
+            p.fd = fd;
+            p.events = POLLIN;
+            int timeout = -1;
+            if(held_byte >= 0) {
+                long long rem = held_until - now_ms();
+                timeout = rem <= 0 ? 0 : (rem > 50 ? 50 : (int)rem);
+            }
+            if(poll(&p, 1, timeout) < 0) {
+                if(errno != EINTR) usleep(100000);
+            } else if(p.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                usleep(100000);
+            }
             continue;
         }
         // 新字节来了,压着的那个先按原来的次序放出去
         flush_held();
 
         if(ch == 0) {
+            // Ctrl+@ 与 Ctrl+Space 在 tty 里都是 0x00,这里分不出来;
+            // 由 console_modifier_thread 按实际键位补发,这边的重复字节丢掉。
+            if(g_ctrl_held.load()) continue;
             dispatch_key(APP_KEY_IME_TOGGLE);
+            continue;
+        }
+        if(ch == 0x1e) {
+            dispatch_key(APP_KEY_STRIKE);  // Ctrl+^
             continue;
         }
         if(ch == 0x7f) {
@@ -486,6 +579,11 @@ static void console_input_thread() {
             if(!console_byte_swallowed(ch)) dispatch_key(ch);
             continue;
         }
+        if(g_ctrl_held.load()) {
+            // Ctrl+3 在键表里也是 ESC;等修饰键线程确认原始键码。
+            for(int i = 0; i < 10 && g_ctrl_last_key.load() == 0; ++i) usleep(1000);
+            if(g_ctrl_last_key.load() == KEY_3) continue;
+        }
 
         std::string seq;
         for(int i = 0; i < 8; ++i) {
@@ -501,6 +599,14 @@ static void console_input_thread() {
         if(seq.size() == 1 &&
            (seq[0] == 'v' || seq[0] == 'V' || seq[0] == 'w' || seq[0] == 'W' ||
             seq[0] == 'o' || seq[0] == 'O') &&
+           (g_alt_held.load() || g_gui_held.load()))
+            continue;
+        // Alt+I 同理(ESC 'i');真正的 KEY_ALT_I 由修饰键线程补发
+        if(seq.size() == 1 && (seq[0] == 'i' || seq[0] == 'I') &&
+           (g_alt_held.load() || g_gui_held.load()))
+            continue;
+        // Alt+Z 同理(ESC 'z');真正的 KEY_ALT_Z 由修饰键线程补发
+        if(seq.size() == 1 && (seq[0] == 'z' || seq[0] == 'Z') &&
            (g_alt_held.load() || g_gui_held.load()))
             continue;
         if(key < 0) continue;   // 明确要求吞掉的序列(顶排 ✕ 在 evdev 那一路已经派发过)
@@ -697,7 +803,12 @@ static void input_thread(std::string device) {
         // 大纲目录会被反复开/关,Markdown 渲染会被连续翻转。只放行第一次按下。
         if(ev.value == 2 && st.alt &&
            (ev.code == KEY_V || ev.code == KEY_W || ev.code == KEY_O)) continue;
+        if(ev.value == 2 && st.alt && (ev.code == KEY_I || ev.code == KEY_Z)) continue;
         if(ev.value == 2 && st.ctrl && ev.code == KEY_M) continue;
+        if(ev.value == 2 && st.ctrl &&
+           ((ev.code >= KEY_1 && ev.code <= KEY_6) || ev.code == KEY_0 ||
+            ev.code == KEY_MINUS || ev.code == KEY_LEFTBRACE || ev.code == KEY_EQUAL))
+            continue;
         if(!st.ctrl && !st.alt && ev.code == KEY_Q && app_ui_is_main_screen()) {
             app_ui_request_quit();
             continue;
@@ -792,6 +903,7 @@ static void console_modifier_thread(std::string device) {
                     ctrl_tap.used = true;
                 }
                 g_ctrl_held = false;
+                g_ctrl_last_key = 0;
                 handle_tap_modifier(ctrl_tap, ev.code, false);
             }
             continue;
@@ -884,6 +996,7 @@ static void console_modifier_thread(std::string device) {
             }
         }
         if(!down) continue;
+        if(g_ctrl_held.load()) g_ctrl_last_key = ev.code;
         if(left_down) used = true;
         if(ctrl_tap.code) ctrl_tap.used = true;
         if(alt_tap.code) alt_tap.used = true;
@@ -910,12 +1023,34 @@ static void console_modifier_thread(std::string device) {
             if(ev.code == KEY_V) { dispatch_key(APP_KEY_WIN_V); continue; }
             if(ev.code == KEY_W) { dispatch_key(APP_KEY_ALT_W); continue; }
             if(ev.code == KEY_O) { dispatch_key(APP_KEY_TOC); continue; }
+            if(ev.code == KEY_I) { dispatch_key(APP_KEY_ALT_I); continue; }
+            if(ev.code == KEY_Z) { dispatch_key(APP_KEY_ALT_Z); continue; }
         }
-        // Ctrl+J/Ctrl+H/Ctrl+M:tty 那头是 0x0A/0x08/0x0D(会撞回车/退格),这里补发专用码。
+        // Ctrl+J/Ctrl+H/Ctrl+I/Ctrl+M:tty 那头是 0x0A/0x08/0x09/0x0D(撞回车/退格/Tab),
+        // 这里补发专用码。
         if(ev.value == 1 && g_ctrl_held.load() && !g_shift_held.load()) {
             if(ev.code == KEY_J) { dispatch_key(APP_KEY_CTRL_J); continue; }
             if(ev.code == KEY_H) { dispatch_key(APP_KEY_CTRL_H); continue; }
+            if(ev.code == KEY_I) { dispatch_key(APP_KEY_CTRL_I); continue; }
             if(ev.code == KEY_M) { dispatch_key(APP_KEY_MD_TOGGLE); continue; }
+            if(ev.code == KEY_LEFTBRACE) { dispatch_key(APP_KEY_INLINE_CODE); continue; }
+            if(ev.code == KEY_SPACE) { dispatch_key(APP_KEY_IME_TOGGLE); continue; }
+            // Ctrl+0 在设备键表里是 0x00;Ctrl+- 没有控制映射,都要补发
+            if(ev.code == KEY_0) { dispatch_key(APP_KEY_ORDERED_LIST); continue; }
+            if(ev.code == KEY_MINUS) { dispatch_key(APP_KEY_UNORDERED_LIST); continue; }
+            // Ctrl+1..6:切当前行标题级别
+            if(ev.code >= KEY_1 && ev.code <= KEY_6) {
+                dispatch_key(APP_KEY_HEADING_BASE + (ev.code - KEY_1));
+                continue;
+            }
+        }
+        if(ev.value == 1 && g_ctrl_held.load() && g_shift_held.load() && ev.code == KEY_2) {
+            dispatch_key(APP_KEY_INLINE_CODE);
+            continue;
+        }
+        if(ev.value == 1 && g_ctrl_held.load() && g_shift_held.load() && ev.code == KEY_6) {
+            dispatch_key(APP_KEY_STRIKE);
+            continue;
         }
         // Ctrl+Enter → 发送/保存。同样只能从 evdev 补:键表里 Ctrl+Enter 就是 K_ENTER,
         // tty 那一路和普通回车一样吐 0x0d(见 console_byte_swallowed),分不出来。

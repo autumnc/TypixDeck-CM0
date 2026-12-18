@@ -29,6 +29,8 @@ enum : int {
     kAppKeyLeft = 0x82,
     kAppKeyRight = 0x83,
     kAppKeyImeToggle = 0x84,       // Ctrl+Space
+    kAppKeyCtrlEnter = 0x85,       // Ctrl+M / Ctrl+Enter
+    kAppKeyHelp = 0xA3,            // Ctrl+Shift+/
     kAppKeyFullwidthToggle = 0x8B, // Shift+空格
     kAppKeyTradToggle = 0x8C,      // Ctrl+Shift+F
     kAppKeyLShiftTap = 0x8D,       // 单独轻点左 Shift(输入法开着时切中英)

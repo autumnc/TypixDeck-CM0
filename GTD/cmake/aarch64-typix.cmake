@@ -21,7 +21,7 @@ endif()
 set(CMAKE_TRY_COMPILE_PLATFORM_VARIABLES GTD_SYSROOT)
 
 # 顺带把静态产物这条钉死(见下面 CMAKE_EXE_LINKER_FLAGS_INIT 的注释)。
-set(GTD_STATIC ON CACHE BOOL "" FORCE)
+set(GTD_STATIC OFF CACHE BOOL "" FORCE)
 
 set(_triple aarch64-linux-gnu)
 set(_cxxver 14.2.1)
@@ -60,4 +60,5 @@ set(CMAKE_CXX_FLAGS_INIT "${_common} -nostdinc++ \
 # -static 放这儿而不是只靠 GTD_STATIC:CMake 探编译器 ABI 时那几次 try_compile 不经过
 # 我们的 target,而 sysroot 里只有 .a(没 rsync .so),不静态就会
 # "unable to find library -lstdc++ / -lgcc_s"。
-set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld -static -static-libgcc -static-libstdc++")
+# 输入法直连 librime(共享库),产物必须动态链接 —— 不再加 -static。
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld")

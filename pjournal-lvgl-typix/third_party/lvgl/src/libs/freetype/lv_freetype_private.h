@@ -56,6 +56,47 @@ extern "C" {
 #define FT_INT_TO_F16DOT16(x) ((x) << 16)
 #define FT_F16DOT16_TO_INT(x) ((x) >> 16)
 
+/*
+ * Fixed-size faces (CBDT/CBLC color emoji such as NotoColorEmoji) reject
+ * FT_Set_Pixel_Sizes; the only strike has to be selected explicitly.  The
+ * glyph bitmap then comes out at strike resolution, so callers scale the
+ * strike-space metrics and pixels down to the requested text size.
+ * *em_ppem receives the selected strike's pixels-per-em (0 when unknown).
+ */
+static inline FT_Error lv_freetype_select_font_size(FT_Face face, uint32_t size, int * em_ppem)
+{
+    FT_Error error = FT_Set_Pixel_Sizes(face, 0, (FT_UInt)size);
+    if(error == 0) {
+        if(em_ppem) *em_ppem = face->size ? face->size->metrics.y_ppem : 0;
+        return 0;
+    }
+    if(face->num_fixed_sizes <= 0) return error;
+
+    int best = 0;
+    long best_diff = -1;
+    for(int i = 0; i < face->num_fixed_sizes; i++) {
+        long ppem = face->available_sizes[i].y_ppem;
+        if(ppem <= 0) ppem = face->available_sizes[i].height;
+        long diff = ppem > (long)size ? ppem - (long)size : (long)size - ppem;
+        if(best_diff < 0 || diff < best_diff) {
+            best_diff = diff;
+            best = i;
+        }
+    }
+    error = FT_Select_Size(face, best);
+    if(error) return error;
+    if(em_ppem) *em_ppem = face->size ? face->size->metrics.y_ppem : 0;
+    return 0;
+}
+
+static inline int lv_freetype_scale_metric(int value, uint32_t size, int em_ppem)
+{
+    if(em_ppem <= 0 || (uint32_t)em_ppem == size) return value;
+    int64_t v = (int64_t)value * (int64_t)size;
+    int64_t d = em_ppem;
+    return (int)((v >= 0 ? v + d / 2 : v - d / 2) / d);
+}
+
 /**********************
  *      TYPEDEFS
  **********************/

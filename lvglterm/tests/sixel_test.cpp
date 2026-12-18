@@ -144,6 +144,16 @@ static void test_color_zero_uses_foreground() {
     CHECK_INT(at(b, 0, 0), 0xFF000000u);
 }
 
+static void test_tall_stream_rejected() {
+    // 只在左缘点一列、用 '-' 一路往下:行数必须封顶,不能把空 vector 无限撑大。
+    std::string payload;
+    payload.reserve(17000);
+    payload.append(17000, '-');
+    payload += "~";
+    SixelBitmap b;
+    CHECK(!sixel_decode(payload.data(), payload.size(), 4u << 20, 0, b));
+}
+
 int main() {
     test_empty();
     test_raster_sets_size_and_transparency();
@@ -154,6 +164,7 @@ int main() {
     test_zero_mask_advances();
     test_max_pixels_rejected();
     test_no_pixels_is_failure();
+    test_tall_stream_rejected();
     test_vt340_default_palette();
     test_xterm_high_palette();
     test_color_zero_uses_foreground();

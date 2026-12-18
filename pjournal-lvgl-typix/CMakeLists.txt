@@ -12,6 +12,7 @@ option(PJOURNAL_TARGET_ARM "Tune for target ARMv7 device" OFF)
 option(PJOURNAL_TARGET_TYPIX "Use TypixDeck defaults" ON)
 option(PJOURNAL_FCITX5 "Build the typix-imed input method daemon (the only glib holder)" ON)
 option(PJOURNAL_YONG "Enable the yong input method backend" ON)
+option(PJOURNAL_RIME "Enable the direct librime input method backend" ON)
 # yong 的源码树直接引用本地一份,不做 submodule、不 vendor。引擎(mb/*.c + llib/*.c)
 # 静态链进主程序,不走 dlopen 设备上那个 libmb.so。
 set(PJOURNAL_YONG_DIR "/home/ywz/yong" CACHE PATH "yong source tree")
@@ -24,6 +25,14 @@ set(PJOURNAL_YONG_DATA "" CACHE STRING "yong data dir on the target (empty = $HO
 # **不链 glib**;那份 glib/gio 全闭包只背在常驻进程 typix-imed 一个可执行文件里(见下面
 # 那个 target,glib 的 pkg-config/交叉 sysroot 设置也在那儿)。运行期要有 typix-imed 在
 # 跑,它不在就退化成「没有输入法」,不崩。
+
+# TypixDeck 的 CPU 是 Cortex-A53 (ARMv8-A, 带 CRC32/ASIMD)。aarch64 构建按这颗
+# CPU 调优,让编译器生成 CRC32/TSO 等更合适的指令。zig 的 clang 包装器不认这组
+# GCC 参数,静态备用构建跳过。
+if(PJOURNAL_TARGET_TYPIX AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$"
+   AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    add_compile_options(-march=armv8-a+crc -mtune=cortex-a53)
+endif()
 
 if(PJOURNAL_TARGET_TYPIX)
     set(PJOURNAL_DEFAULT_WIDTH 1024 CACHE STRING "Default framebuffer width")
@@ -80,7 +89,8 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 
 set(FT_DISABLE_ZLIB TRUE CACHE BOOL "" FORCE)
 set(FT_DISABLE_BZIP2 TRUE CACHE BOOL "" FORCE)
-set(FT_DISABLE_PNG TRUE CACHE BOOL "" FORCE)
+# CBDT/CBLC 彩色 emoji(NotoColorEmoji)的位图是 PNG 压缩的,关掉 PNG 就解不出来。
+set(FT_DISABLE_PNG FALSE CACHE BOOL "" FORCE)
 set(FT_DISABLE_HARFBUZZ TRUE CACHE BOOL "" FORCE)
 set(FT_DISABLE_BROTLI TRUE CACHE BOOL "" FORCE)
 add_subdirectory(third_party/freetype EXCLUDE_FROM_ALL)
@@ -136,6 +146,44 @@ if(PJOURNAL_YONG AND EXISTS "${PJOURNAL_YONG_DIR}/include/yong.h")
     set_target_properties(pjournal_yong PROPERTIES C_STANDARD 11)
 else()
     message(STATUS "yong 后端关闭(${PJOURNAL_YONG_DIR}/include/yong.h 不存在)")
+endif()
+
+# 直连 librime:走设备上那份动态库(静态 .a 缺一堆依赖)。动态链接后主程序
+# 也不再能 -static,下面会强制关掉 PJOURNAL_STATIC。
+if(CMAKE_CROSSCOMPILING)
+    set(PJOURNAL_SYSROOT "/home/ywz/void/rootfs" CACHE PATH
+        "Target rootfs providing dynamic libraries (glib/gio, librime)")
+    set(_PJOURNAL_RIME_INCLUDE_DEFAULT "/home/ywz/rime-build/librime-1.17.0/src")
+    set(_PJOURNAL_RIME_LIB_DEFAULT "${PJOURNAL_SYSROOT}/usr/lib/librime.so.1.17.0")
+else()
+    set(_PJOURNAL_RIME_INCLUDE_DEFAULT "/usr/include")
+    set(_PJOURNAL_RIME_LIB_DEFAULT "/usr/lib/librime.so")
+endif()
+set(PJOURNAL_RIME_INCLUDE_DIR "${_PJOURNAL_RIME_INCLUDE_DEFAULT}" CACHE PATH
+    "librime public headers (rime_api.h)")
+set(PJOURNAL_RIME_LIBRARY "${_PJOURNAL_RIME_LIB_DEFAULT}" CACHE FILEPATH
+    "librime shared library")
+if(PJOURNAL_RIME)
+    if(NOT EXISTS "${PJOURNAL_RIME_INCLUDE_DIR}/rime_api.h")
+        message(STATUS "rime 直连后端关闭(${PJOURNAL_RIME_INCLUDE_DIR}/rime_api.h 不存在)")
+        set(PJOURNAL_RIME OFF)
+    elseif(NOT EXISTS "${PJOURNAL_RIME_LIBRARY}")
+        message(STATUS "rime 直连后端关闭(${PJOURNAL_RIME_LIBRARY} 不存在)")
+        set(PJOURNAL_RIME OFF)
+    endif()
+endif()
+# 动态链接 librime 后,主程序和 glibc/libstdc++ 也变成运行时解析。主机自带交叉
+# 工具链的 glibc(2.43)比设备(2.41)新,直接链会生成设备跑不起来的二进制。
+# 要求交叉构建显式给 -DCMAKE_SYSROOT=<目标 rootfs>,否则宁可不启用 rime,
+# 让老的纯静态 build-arm 流程保持原样。
+if(CMAKE_CROSSCOMPILING AND PJOURNAL_RIME AND NOT CMAKE_SYSROOT)
+    message(STATUS "rime 直连后端关闭(交叉编译需 -DCMAKE_SYSROOT=${PJOURNAL_SYSROOT})")
+    set(PJOURNAL_RIME OFF)
+endif()
+# 设备上只有动态 librime,要链它就不能再 -static。
+if(PJOURNAL_RIME AND PJOURNAL_STATIC)
+    message(STATUS "rime 直连后端使用动态 librime:本次构建关闭 PJOURNAL_STATIC")
+    set(PJOURNAL_STATIC OFF)
 endif()
 
 add_executable(pjournal-lvgl
@@ -198,6 +246,24 @@ target_compile_definitions(pjournal-lvgl PRIVATE
     PJOURNAL_DEFAULT_EXTRA_INPUTS="${PJOURNAL_DEFAULT_EXTRA_INPUTS}"
     PJOURNAL_DEFAULT_TOUCH="${PJOURNAL_DEFAULT_TOUCH}")
 
+# 直连 librime:走设备上那份动态库(静态 .a 缺一堆依赖)。动态链接后主程序
+# 也不再能 -static,上面已经强制关掉 PJOURNAL_STATIC。
+if(PJOURNAL_RIME)
+    target_sources(pjournal-lvgl PRIVATE src/rime_ime.cpp)
+    target_compile_definitions(pjournal-lvgl PRIVATE PJOURNAL_HAS_RIME)
+    target_include_directories(pjournal-lvgl PRIVATE ${PJOURNAL_RIME_INCLUDE_DIR})
+    target_link_libraries(pjournal-lvgl PRIVATE ${PJOURNAL_RIME_LIBRARY})
+    if(CMAKE_CROSSCOMPILING)
+        # librime 自己还带 yaml-cpp/leveldb/marisa/opencc/glog 等依赖,链接器和
+        # 运行时都得从目标 rootfs 里找,别落到主机的同名库上。
+        target_link_directories(pjournal-lvgl PRIVATE
+            ${PJOURNAL_SYSROOT}/usr/lib ${PJOURNAL_SYSROOT}/lib)
+        target_link_options(pjournal-lvgl PRIVATE
+            "-Wl,-rpath-link,${PJOURNAL_SYSROOT}/usr/lib"
+            "-Wl,-rpath-link,${PJOURNAL_SYSROOT}/lib")
+    endif()
+endif()
+
 if(TARGET pjournal_yong)
     target_link_libraries(pjournal-lvgl PRIVATE pjournal_yong)
 endif()
@@ -210,8 +276,6 @@ if(PJOURNAL_FCITX5)
     # rootfs 里的 usr/lib32 就是 usr/lib,所以 pc 文件里的 -L/usr/lib32 也指得对。
     find_package(PkgConfig REQUIRED)
     if(CMAKE_CROSSCOMPILING)
-        set(PJOURNAL_SYSROOT "/home/ywz/void/rootfs" CACHE PATH
-            "Target rootfs providing glib/gio for the typix-imed daemon")
         if(NOT EXISTS "${PJOURNAL_SYSROOT}/usr/lib/pkgconfig/gio-2.0.pc")
             message(FATAL_ERROR "PJOURNAL_SYSROOT=${PJOURNAL_SYSROOT} 里没有 gio-2.0.pc")
         endif()
@@ -242,6 +306,8 @@ if(PJOURNAL_FCITX5)
 endif()
 
 target_compile_options(pjournal-lvgl PRIVATE -Wall -Wextra -Wno-unused-parameter)
+# lv_blend_neon.S 没写 .note.GNU-stack,显式标记非可执行栈避免链接器告警
+target_link_options(pjournal-lvgl PRIVATE -Wl,-z,noexecstack)
 if(PJOURNAL_TARGET_ARM)
     target_compile_options(pjournal-lvgl PRIVATE -mcpu=arm1176jzf-s -mfpu=vfp -mfloat-abi=hard)
 endif()

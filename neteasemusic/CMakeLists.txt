@@ -91,6 +91,6 @@ target_link_libraries(netease-music PRIVATE
 # 排在前面,所以同名头(含 key_codes.h)仍以本工程那份为准。
 target_include_directories(netease-music PRIVATE ${PJOURNAL_SRC}/include)
 
-if(NETEASE_STATIC)
-    target_link_options(netease-music PRIVATE -static -static-libgcc -static-libstdc++)
-endif()
+# 进程内 librime(「rime直连」)。直连只能链设备上的共享库,所以产物改成动态链接。
+include(${PJOURNAL_SRC}/cmake/typix_rime.cmake)
+typix_enable_direct_rime(netease-music)

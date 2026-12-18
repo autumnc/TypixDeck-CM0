@@ -9,6 +9,11 @@
 #define LV_DEF_REFR_PERIOD 16
 #define LV_DPI_DEF 130
 #define LV_DRAW_THREAD_STACK_SIZE (64 * 1024)
+// NEON 汇编是 ARMv7(armhf)专用的:AArch64 也定义了 __ARM_ARCH/__ARM_NEON,
+// 但汇编器的 .arch armv7a 指令会被拒绝。
+#if defined(__ARM_ARCH) && __ARM_ARCH == 7 && defined(__ARM_NEON)
+#define LV_USE_DRAW_SW_ASM LV_DRAW_SW_ASM_NEON
+#endif
 #define LV_USE_OS LV_OS_PTHREAD
 #define LV_USE_LOG 1
 #define LV_LOG_LEVEL LV_LOG_LEVEL_WARN
@@ -35,6 +40,7 @@
 #define LV_USE_FREETYPE 1
 #define LV_FREETYPE_CACHE_FT_GLYPH_CNT 512
 #define LV_FREETYPE_USE_LVGL_PORT 0
+#define LV_USE_IMGFONT 1
 
 #define LV_USE_LINUX_FBDEV 1
 #define LV_LINUX_FBDEV_BSD 0

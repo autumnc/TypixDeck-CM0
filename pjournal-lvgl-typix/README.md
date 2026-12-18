@@ -57,6 +57,17 @@ more. `toolchain-aarch64-zig.cmake` produces a *static musl* binary and hence fo
 `include/yong.h`, `llib/*.c`, …). On the device that is `/home/ywz/yong-src`;
 `/home/ywz/yong` is the runtime **data** directory and must not be used here.
 
+`PJOURNAL_RIME` (default `ON`) enables the direct librime backend (`src/rime_ime.cpp`),
+which calls `RimeApi` in-process instead of going through fcitx5. It links the dynamic
+`librime.so` into the app (librime itself does not pull in glib), so enabling it forces
+`PJOURNAL_STATIC=OFF`. If `rime_api.h` or the library is missing the backend is silently
+disabled and the setting falls back to the built-in IME. Cross builds default to
+`/home/ywz/rime-build/librime-1.17.0/src` and
+`${PJOURNAL_SYSROOT}/usr/lib/librime.so.1.17.0`, and stay disabled unless
+`-DCMAKE_SYSROOT=<rootfs>` is given; native builds use `/usr/include` and
+`/usr/lib/librime.so` (override with `PJOURNAL_RIME_INCLUDE_DIR` /
+`PJOURNAL_RIME_LIBRARY`).
+
 Voice dictation (hold space, speak, release) follows the same daemon pattern. **All**
 recording and Baidu ASR live in the resident **`typix-voice-agent`**; an app only links
 the thin POSIX socket client (`src/typix_voice.cpp` + the shared `src/typix_frame.cpp`)
@@ -153,3 +164,5 @@ Useful runtime environment variables:
 - `PJOURNAL_TOUCH=/dev/input/by-path/platform-i2c@0-event`
 - `PJOURNAL_FONT_DIR=/home/ywz/.fonts`
 - `PJOURNAL_WLAN=wlan0`
+- `PJOURNAL_RIME_USER_DIR=$HOME/.local/share/rime` (direct rime user data dir)
+- `PJOURNAL_RIME_SHARED_DIR=/usr/share/rime-data` (direct rime shared data dir)

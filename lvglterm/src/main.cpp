@@ -61,6 +61,27 @@ term::TermUi g_ui;
 term::SettingsUi g_settings_ui;
 bool g_quit = false;
 
+constexpr int kMenuCount = 4;
+const char *const kMenuItems[kMenuCount] = {
+    "返回启动器(关闭会话)",
+    "设置",
+    "清屏",
+    "快捷键说明",
+};
+
+lv_obj_t *g_menu = nullptr;
+lv_obj_t *g_menu_rows[kMenuCount] = {};
+int g_menu_sel = 0;
+bool g_menu_visible = false;
+
+lv_obj_t *g_help = nullptr;
+bool g_help_visible = false;
+
+std::string g_ime_sig;
+std::string g_status_sig;
+void update_ime_bar();
+void update_status();
+
 // 界面字体(小一号那支)。字体在 main()/reload_fonts() 里按设置加载,加载完往这儿
 // 挂一份 —— 小智浮层量字宽要它。
 lv_font_t *g_ui_font = nullptr;
@@ -132,6 +153,198 @@ void scan_fonts() {
     g_fonts.scan("/usr/share/fonts");
 }
 
+// ---------------------------------------------------------------- 终端菜单/帮助
+
+void refresh_menu_selection() {
+    const term::TermTheme &th = term::theme_current();
+    for(int i = 0; i < kMenuCount; ++i) {
+        if(!g_menu_rows[i]) continue;
+        const bool sel = i == g_menu_sel;
+        const std::string text = std::string(sel ? "▶ " : "  ") + kMenuItems[i];
+        lv_label_set_text(g_menu_rows[i], text.c_str());
+        lv_obj_set_style_text_color(g_menu_rows[i],
+                                    lv_color_hex(sel ? th.cursor : th.panel_fg), 0);
+    }
+}
+
+void build_menu() {
+    if(!g_ui_font) return;
+    const term::TermTheme &th = term::theme_current();
+    const int line_h = (int)lv_font_get_line_height(g_ui_font);
+    const int pad = 20;
+    const int w = 560;
+    const int title_h = line_h + 16;
+    const int row_h = line_h + 12;
+    const int h = 10 + title_h + kMenuCount * row_h + 16;
+
+    g_menu = lv_obj_create(lv_screen_active());
+    lv_obj_set_size(g_menu, w, h);
+    lv_obj_align(g_menu, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_radius(g_menu, 8, 0);
+    lv_obj_set_style_border_width(g_menu, 2, 0);
+    lv_obj_set_style_border_color(g_menu, lv_color_hex(th.panel_fg), 0);
+    lv_obj_set_style_bg_color(g_menu, lv_color_hex(th.panel_bg), 0);
+    lv_obj_set_style_bg_opa(g_menu, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(g_menu, 0, 0);
+    lv_obj_set_style_shadow_width(g_menu, 0, 0);
+    lv_obj_remove_flag(g_menu, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(g_menu, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *title = lv_label_create(g_menu);
+    lv_label_set_text(title, "终端菜单");
+    lv_obj_set_style_text_font(title, g_ui_font, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(th.status), 0);
+    lv_obj_set_pos(title, pad, 10);
+
+    for(int i = 0; i < kMenuCount; ++i) {
+        g_menu_rows[i] = lv_label_create(g_menu);
+        lv_obj_set_style_text_font(g_menu_rows[i], g_ui_font, 0);
+        lv_obj_set_pos(g_menu_rows[i], pad, 10 + title_h + i * row_h);
+    }
+    g_menu_sel = 0;
+    refresh_menu_selection();
+}
+
+void build_help() {
+    if(!g_ui_font) return;
+    const term::TermTheme &th = term::theme_current();
+    static const char *const lines[] = {
+        "F10          终端菜单",
+        "Ctrl+Shift+/ 快捷键说明",
+        "Ctrl+空格    输入法开关",
+        "Shift+↑↓     回看",
+        "PgUp/PgDn    发给 shell",
+        "Esc          发给 shell",
+        "长按 △       设置",
+        "",
+        "任意键关闭",
+    };
+    const int n = (int)(sizeof(lines) / sizeof(lines[0]));
+    const int line_h = (int)lv_font_get_line_height(g_ui_font);
+    const int pad = 20;
+    const int w = 520;
+    const int title_h = line_h + 16;
+    const int h = 10 + title_h + n * line_h + 16;
+
+    g_help = lv_obj_create(lv_screen_active());
+    lv_obj_set_size(g_help, w, h);
+    lv_obj_align(g_help, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_radius(g_help, 8, 0);
+    lv_obj_set_style_border_width(g_help, 2, 0);
+    lv_obj_set_style_border_color(g_help, lv_color_hex(th.panel_fg), 0);
+    lv_obj_set_style_bg_color(g_help, lv_color_hex(th.panel_bg), 0);
+    lv_obj_set_style_bg_opa(g_help, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(g_help, 0, 0);
+    lv_obj_set_style_shadow_width(g_help, 0, 0);
+    lv_obj_remove_flag(g_help, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(g_help, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *title = lv_label_create(g_help);
+    lv_label_set_text(title, "快捷键说明");
+    lv_obj_set_style_text_font(title, g_ui_font, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(th.status), 0);
+    lv_obj_set_pos(title, pad, 10);
+
+    for(int i = 0; i < n; ++i) {
+        lv_obj_t *l = lv_label_create(g_help);
+        lv_label_set_text(l, lines[i]);
+        lv_obj_set_style_text_font(l, g_ui_font, 0);
+        lv_obj_set_style_text_color(l, lv_color_hex(th.panel_fg), 0);
+        lv_obj_set_pos(l, pad, 10 + title_h + i * line_h);
+    }
+}
+
+// 字体/主题变了就整块重建:浮层的字号和配色都跟着设置走。
+void build_overlays() {
+    g_menu_visible = false;
+    g_help_visible = false;
+    if(g_menu) {
+        lv_obj_delete(g_menu);
+        g_menu = nullptr;
+    }
+    for(auto &row : g_menu_rows) row = nullptr;
+    if(g_help) {
+        lv_obj_delete(g_help);
+        g_help = nullptr;
+    }
+    build_menu();
+    build_help();
+}
+
+void show_menu() {
+    if(!g_menu) return;
+    g_menu_visible = true;
+    lv_obj_remove_flag(g_menu, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(g_menu);
+}
+
+void hide_menu() {
+    if(!g_menu) return;
+    lv_obj_add_flag(g_menu, LV_OBJ_FLAG_HIDDEN);
+    g_menu_visible = false;
+}
+
+void show_help() {
+    if(!g_help) return;
+    g_help_visible = true;
+    lv_obj_remove_flag(g_help, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(g_help);
+}
+
+void hide_help() {
+    if(!g_help) return;
+    lv_obj_add_flag(g_help, LV_OBJ_FLAG_HIDDEN);
+    g_help_visible = false;
+}
+
+void clear_screen() {
+    if(!g_vt) return;
+    g_vt->feed("\033[2J\033[H", 7);
+    g_vt->scroll_to_bottom();
+    g_ui.invalidate_all();
+}
+
+void activate_menu_item() {
+    switch(g_menu_sel) {
+    case 0:
+        hide_menu();
+        g_quit = true;
+        return;
+    case 1:
+        hide_menu();
+        g_settings_ui.show();
+        return;
+    case 2:
+        hide_menu();
+        clear_screen();
+        return;
+    case 3:
+        hide_menu();
+        show_help();
+        return;
+    default: return;
+    }
+}
+
+void handle_menu_key(int key) {
+    switch(key) {
+    case term::kAppKeyUp:
+        g_menu_sel = (g_menu_sel + kMenuCount - 1) % kMenuCount;
+        refresh_menu_selection();
+        break;
+    case term::kAppKeyDown:
+        g_menu_sel = (g_menu_sel + 1) % kMenuCount;
+        refresh_menu_selection();
+        break;
+    case '\n':
+    case '\r':
+    case term::kAppKeyCtrlEnter: activate_menu_item(); break;
+    case 27:
+    case term::kKeyF10: hide_menu(); break;
+    default: break;  // 菜单开着时其它键一律吞掉
+    }
+}
+
 // ---------------------------------------------------------------- 字体重载
 
 // 配置里留空就是这个(和以前 LVGLTERM_FONT 没设时的行为一样)。
@@ -200,6 +413,11 @@ void reload_fonts(bool primary_changed) {
     g_vt->resize(g_ui.cols(), g_ui.rows());
     g_pty.set_winsize(g_ui.cols(), g_ui.rows());
     g_ui.invalidate_all();
+    build_overlays();
+    g_ime_sig.clear();
+    g_status_sig.clear();
+    update_ime_bar();
+    update_status();
 }
 
 // 设置界面改了一项之后,把改动落到该落的地方。
@@ -213,6 +431,7 @@ void apply_setting_change(term::SettingChange ch) {
         // 格子里存的是调色板索引,换张表屏上已有的内容就跟着变色了,不用 shell 重画。
         g_ui.refresh_theme();
         g_settings_ui.refresh_theme();
+        build_overlays();
         break;
     case term::SettingChange::Cursor:
         g_ui.set_cursor_style(st.cursor_style, st.cursor_blink);
@@ -246,9 +465,6 @@ std::string shell_path() {
 }
 
 // ---------------------------------------------------------------- 输入法浮层
-
-std::string g_ime_sig;
-std::string g_status_sig;
 
 void update_ime_bar() {
     TypixIme &ime = typix_ime();
@@ -313,7 +529,9 @@ static voice_overlay::Style term_voice_style() {
     st.screen_w = lv_display_get_horizontal_resolution(nullptr);
     st.screen_h = lv_display_get_vertical_resolution(nullptr);
     st.bottom = st.screen_h - g_ui.ime_reserve();
-    st.blocked = [] { return g_settings_ui.visible(); };
+    st.blocked = [] {
+        return g_settings_ui.visible() || g_menu_visible || g_help_visible;
+    };
     return st;
 }
 
@@ -322,8 +540,6 @@ static voice_overlay::Style term_voice_style() {
 // 输入线程把按键丢过来(action_handle_key 跑在主线程)。
 extern "C" void app_handle_key(int key) {
     if(key <= 0 || !g_vt) return;
-    // 小智语音浮层挂着时,Esc 先收它(不然那一下会当成终端里的 Esc 发给 shell)。
-    if(voice_overlay::handle_key(key)) return;
     TypixIme &ime = typix_ime();
 
     // ---- 设置界面开着:键全归它,输入法/回看/pty 一律不碰 ----
@@ -342,6 +558,28 @@ extern "C" void app_handle_key(int key) {
         g_settings_ui.hide();
         g_settings_closed_at = tick_ms();
         g_ui.invalidate_all();
+        update_ime_bar();
+        update_status();
+        return;
+    }
+
+    // 帮助浮层上写着「任意键关闭」,就真的任意键都关。
+    if(g_help_visible) {
+        hide_help();
+        return;
+    }
+
+    if(g_menu_visible) {
+        handle_menu_key(key);
+        return;
+    }
+
+    // 小智语音浮层挂着时,Esc 先收它(不然那一下会当成终端里的 Esc 发给 shell)。
+    if(voice_overlay::handle_key(key)) return;
+
+    // F10 打开菜单,不进 shell。
+    if(key == term::kKeyF10) {
+        show_menu();
         return;
     }
 
@@ -383,6 +621,11 @@ extern "C" void app_handle_key(int key) {
     // ---- 回看 ----
     if(const int lines = term::scroll_lines(key, g_vt->rows())) {
         g_vt->scroll_view(lines);
+        return;
+    }
+
+    if(key == term::kAppKeyHelp) {
+        show_help();
         return;
     }
 
@@ -518,6 +761,7 @@ int main() {
     // 那就是没设置界面,终端照跑。
     if(!g_settings_ui.create(scr, ui_font, width, height))
         fprintf(stderr, "lvglterm: 设置界面建不起来,长按 △ 无效\n");
+    build_overlays();
 
     // ---- 起 shell ----
     // ★ 到这一行为止一个线程都没起过(fork 的安全前提,见文件头)。
@@ -540,8 +784,12 @@ int main() {
     if(!spawned) {
         // 起不来也要把界面留在屏上:一片黑屏既不知道为什么,也不知道 ✕ 还用不用得了。
         // 输入线程已经起来了,按 ✕ 就能退。
-        g_ui.show_osd("无法启动 " + shell + ",按 ✕ 返回启动器", lv_tick_get(), 60000);
+        g_ui.show_osd("无法启动 " + shell + ",按 ✕ 或 F10 返回启动器", lv_tick_get(), 60000);
+    } else {
+        g_ui.show_osd("F10 菜单", lv_tick_get(), 2000);
     }
+    update_ime_bar();
+    update_status();
 
     while(!g_quit && !g_signal_quit) {
         // 按键先全部取出来按序处理,再干别的 —— 顺序就是按下顺序(见 input.h)。
@@ -554,7 +802,7 @@ int main() {
                 // 得留给用户看,退出的时机交给他自己按 ✕。
                 if(!in.empty()) vt.feed(in.data(), in.size());
                 g_pty.close();
-                g_ui.show_osd("shell 已退出,按 ✕ 返回启动器", lv_tick_get(), 5000);
+                g_ui.show_osd("shell 已退出,按 ✕ 或 F10 返回启动器", lv_tick_get(), 60000);
             } else if(!in.empty()) {
                 vt.feed(in.data(), in.size());
             }
@@ -566,8 +814,8 @@ int main() {
 
         g_ui.invalidate_dirty();
         vt.clear_dirty();
-        // 设置界面盖在上面时这两个浮层看不见,别白算(每圈都要拼签名比内容)。
-        if(!g_settings_ui.visible()) {
+        // 设置/菜单/帮助盖在上面时这两个浮层看不见,别白算(每圈都要拼签名比内容)。
+        if(!g_settings_ui.visible() && !g_menu_visible && !g_help_visible) {
             update_ime_bar();
             update_status();
         }

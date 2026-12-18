@@ -100,12 +100,10 @@ target_compile_definitions(file-manager PRIVATE
     PJOURNAL_DEFAULT_EXTRA_INPUTS="${PJOURNAL_DEFAULT_EXTRA_INPUTS}"
     PJOURNAL_DEFAULT_TOUCH="${PJOURNAL_DEFAULT_TOUCH}")
 
-# ---- 静态链接 --------------------------------------------------------------
-# 产物是单个静态 ELF。没有 glib 之后只剩 libc/libstdc++/pthread + 图片解码库。
-# 链接期会报 dlopen/getaddrinfo/getpwuid 的「在静态链接的程序里使用」警告 —— 不影响。
-#
-# 图片解码:-ljpeg -lpng -lgif 是从设备 sysroot 里静态拉的(libpng 还要 -lz)。
-target_link_options(file-manager PRIVATE -static -static-libgcc -static-libstdc++)
+# ---- 输入法:进程内 librime(「rime直连」)-----------------------------------
+# 直连只能链设备上的共享库,所以产物改成动态链接(不再 -static)。
+include(${PJOURNAL_SRC}/cmake/typix_rime.cmake)
+typix_enable_direct_rime(file-manager)
 target_link_libraries(file-manager PRIVATE
     lvgl freetype m pthread
     -ljpeg -lpng -lgif -lz)

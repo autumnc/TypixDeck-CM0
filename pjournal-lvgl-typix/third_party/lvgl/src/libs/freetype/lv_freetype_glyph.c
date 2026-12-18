@@ -136,8 +136,16 @@ static bool freetype_glyph_create_cb(lv_freetype_glyph_cache_data_t * data, void
     FT_Face face = dsc->cache_node->face;
     FT_UInt glyph_index = FT_Get_Char_Index(face, data->unicode);
 
-    FT_Set_Pixel_Sizes(face, 0, dsc->size);
-    error = FT_Load_Glyph(face, glyph_index,  FT_LOAD_COMPUTE_METRICS | FT_LOAD_NO_BITMAP | FT_LOAD_NO_AUTOHINT);
+    int em_ppem = 0;
+    lv_freetype_select_font_size(face, dsc->size, &em_ppem);
+    /* COLR 字体的彩色字形(cmap 命中的基字形)轮廓是空的,必须带 FT_LOAD_COLOR
+       渲染成 BGRA 位图,尺度和 offset 只能从位图取。 */
+    FT_Bool color_face = FT_HAS_COLOR(face) != 0;
+    FT_Bool lcd_face = !color_face && FT_IS_SCALABLE(face);
+    FT_Int32 load_flags = FT_LOAD_COMPUTE_METRICS | FT_LOAD_NO_BITMAP | FT_LOAD_NO_AUTOHINT;
+    if(color_face) load_flags = FT_LOAD_COLOR | FT_LOAD_RENDER | FT_LOAD_NO_AUTOHINT;
+    else if(lcd_face) load_flags = FT_LOAD_COMPUTE_METRICS | FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_LCD;
+    error = FT_Load_Glyph(face, glyph_index, load_flags);
     if(error) {
         FT_ERROR_MSG("FT_Load_Glyph", error);
         lv_mutex_unlock(&dsc->cache_node->face_lock);
@@ -165,13 +173,39 @@ static bool freetype_glyph_create_cb(lv_freetype_glyph_cache_data_t * data, void
     else if(dsc->render_mode == LV_FREETYPE_FONT_RENDER_MODE_BITMAP) {
         FT_Bitmap * glyph_bitmap = &face->glyph->bitmap;
 
-        dsc_out->adv_w = FT_F26DOT6_TO_INT(glyph->advance.x);        /*Width of the glyph in [pf]*/
-        dsc_out->box_h = glyph_bitmap->rows;                         /*Height of the bitmap in [px]*/
-        dsc_out->box_w = glyph_bitmap->width;                        /*Width of the bitmap in [px]*/
-        dsc_out->ofs_x = glyph->bitmap_left;                         /*X offset of the bitmap in [pf]*/
-        dsc_out->ofs_y = glyph->bitmap_top -
-                         dsc_out->box_h;                             /*Y offset of the bitmap measured from the as line*/
-        dsc_out->format = LV_FONT_GLYPH_FORMAT_A8;
+        bool color_bitmap = false;
+        bool lcd_bitmap = false;
+#if LV_USE_IMGFONT
+        color_bitmap = color_face && glyph_bitmap->pixel_mode == FT_PIXEL_MODE_BGRA;
+        if(color_bitmap) dsc_out->format = LV_FONT_GLYPH_FORMAT_IMAGE;
+        else
+#endif
+        {
+            lcd_bitmap = lcd_face && glyph_bitmap->pixel_mode == FT_PIXEL_MODE_LCD;
+            if(lcd_bitmap) dsc_out->format = LV_FONT_GLYPH_FORMAT_A8_LCD;
+            else dsc_out->format = LV_FONT_GLYPH_FORMAT_A8;
+        }
+
+        int adv_w = FT_F26DOT6_TO_INT(glyph->advance.x);        /*Width of the glyph in [pf]*/
+        int box_h = glyph_bitmap->rows;                         /*Height of the bitmap in [px]*/
+        int box_w = glyph_bitmap->width;                        /*Width of the bitmap in [px]*/
+        if(lcd_bitmap) box_w /= 3;                              /*LCD bitmap stores 3 subpixels per pixel*/
+        int ofs_x = glyph->bitmap_left;                         /*X offset of the bitmap in [pf]*/
+        int ofs_y_top = glyph->bitmap_top;                      /*Y offset of the bitmap measured from the as line*/
+        /* A fixed strike was selected above; scale strike-space metrics down to the text size. */
+        if(color_bitmap) {
+            adv_w = lv_freetype_scale_metric(adv_w, dsc->size, em_ppem);
+            box_h = lv_freetype_scale_metric(box_h, dsc->size, em_ppem);
+            box_w = lv_freetype_scale_metric(box_w, dsc->size, em_ppem);
+            ofs_x = lv_freetype_scale_metric(ofs_x, dsc->size, em_ppem);
+            ofs_y_top = lv_freetype_scale_metric(ofs_y_top, dsc->size, em_ppem);
+        }
+
+        dsc_out->adv_w = adv_w;
+        dsc_out->box_h = box_h;
+        dsc_out->box_w = box_w;
+        dsc_out->ofs_x = ofs_x;
+        dsc_out->ofs_y = ofs_y_top - box_h;
     }
 
     dsc_out->is_placeholder = glyph_index == 0;

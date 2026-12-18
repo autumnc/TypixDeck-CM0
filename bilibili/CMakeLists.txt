@@ -122,12 +122,9 @@ target_compile_definitions(typix-bilibili PRIVATE
     BILI_DEFAULT_EXTRA_INPUTS="${BILI_DEFAULT_EXTRA_INPUTS}"
     BILI_DEFAULT_TOUCH="${BILI_DEFAULT_TOUCH}")
 
-if(BILI_STATIC)
-    # 单个静态 ELF,和 GTD/weather/flomo 一致。没有 glib 之后这里只剩 libc/libstdc++、
-    # libcrypto。链接期会刷几条 dlopen/getaddrinfo/getpwuid 的「静态链接里用了它」警告
-    # —— 不影响。
-    target_link_options(typix-bilibili PRIVATE -static -static-libgcc -static-libstdc++)
-endif()
+# 进程内 librime(「rime直连」)。直连只能链设备上的共享库,所以产物改成动态链接。
+include(${PJOURNAL_SRC}/cmake/typix_rime.cmake)
+typix_enable_direct_rime(typix-bilibili)
 target_link_libraries(typix-bilibili PRIVATE lvgl freetype m pthread
     -Wl,--start-group ${CRYPTO_STATIC_LDFLAGS} -Wl,--end-group)
 

@@ -47,6 +47,13 @@ void sync_store(Store &store, std::string &status) {
             }
             r = api.delete_memo(m.slug);
             op_name = "删除";
+            // 服务端已经删掉(或本来就不存在)时返回「没有找到 memo」,本地当作删除成功,
+            // 否则这条 dirty 永远清不掉,每次同步都卡在这里。
+            if(!r.ok && r.message.find("没有找到") != std::string::npos) {
+                m.dirty = false;
+                m.pendingOp.clear();
+                continue;
+            }
         } else {
             continue;
         }

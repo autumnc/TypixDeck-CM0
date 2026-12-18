@@ -97,7 +97,8 @@ ApiResult parse_response(int status, const std::string &body) {
     if(root["code"].isNumber()) code = root["code"].asInt(-1);
     else if(root["code"].isString()) code = std::atoi(root["code"].asString().c_str());
     if(code == 0) return {true, "", root["data"]};
-    std::string msg = root["message"].asString(root["msg"].asString());
+    std::string msg = root["message"].asString();
+    if(msg.empty()) msg = root["msg"].asString();
     if(msg.empty()) msg = "API code " + std::to_string(code) + " " + snippet(body);
     return {false, msg, root};
 }

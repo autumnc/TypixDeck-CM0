@@ -105,10 +105,12 @@ target_compile_definitions(flomo-notes PRIVATE
     PJOURNAL_DEFAULT_EXTRA_INPUTS="${PJOURNAL_DEFAULT_EXTRA_INPUTS}"
     PJOURNAL_DEFAULT_TOUCH="${PJOURNAL_DEFAULT_TOUCH}")
 
-# ---- 静态链接 --------------------------------------------------------------
-# 用户要求产物是单个静态 ELF。没有 glib 之后这里就只剩 libc/libstdc++/pthread,
-# 不再需要 glib 家族那套 -Wl,--start-group 的循环依赖展开。
-target_link_options(flomo-notes PRIVATE -static -static-libgcc -static-libstdc++)
+# ---- 输入法:进程内 librime(「rime直连」)-----------------------------------
+include(${PJOURNAL_SRC}/cmake/typix_rime.cmake)
+typix_enable_direct_rime(flomo-notes)
+
+# ---- 链接 ------------------------------------------------------------------
+# 直连 librime 只能链设备上的共享库,所以产物改成动态链接(不再 -static)。
 target_link_libraries(flomo-notes PRIVATE lvgl freetype m pthread)
 
 install(TARGETS flomo-notes RUNTIME DESTINATION bin)

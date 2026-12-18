@@ -19,6 +19,8 @@ enum AppKey {
     KEY_HOME = 0x8E,
     KEY_END = 0x8F,
     KEY_FILE_BASE = 0x90,
+    KEY_UNORDERED_LIST = 0x9A, // Ctrl+-:下一行插入无序列表
+    KEY_ORDERED_LIST = 0x9B,   // Ctrl+0:插入有序列表
     KEY_PAGE_UP = 0xA0,
     KEY_PAGE_DOWN = 0xA1,
     KEY_SEARCH = 0xA2,
@@ -48,4 +50,11 @@ enum AppKey {
     KEY_ALT_W = 0xB6,      // Alt+W:模板日记里获取天气
     KEY_MD_TOGGLE = 0xB7,  // Ctrl+M:开关 Markdown 实时渲染
     KEY_TOC = 0xB8,        // Alt+O:大纲目录(TOC)
+    // 再往下也只在这个空闲段里排:上游 078a2e1 的键码同样撞了本机已占用的 0xA6-0xAD。
+    KEY_F11 = 0xB9,           // F11:WiFi 电源快捷开关
+    KEY_ALT_I = 0xBA,         // Alt+I:打开灵感面板
+    KEY_ALT_Z = 0xBB,         // Alt+Z:折叠/展开当前标题
+    KEY_INLINE_CODE = 0xBC,   // Ctrl+@:选中文字代码化
+    KEY_STRIKE = 0xBD,        // Ctrl+^:选中文字加删除线
+    KEY_HEADING_BASE = 0xC0,  // Ctrl+1..6:当前行设为 1..6 级标题
 };

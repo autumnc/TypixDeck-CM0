@@ -48,6 +48,7 @@ typedef enum {
     /**< Advanced formats*/
     LV_FONT_GLYPH_FORMAT_VECTOR = 0x0A, /**< Vectorial format*/
     LV_FONT_GLYPH_FORMAT_SVG    = 0x0B, /**< SVG format*/
+    LV_FONT_GLYPH_FORMAT_A8_LCD = 0x0C, /**< Interleaved RGB subpixel coverage, 3 bytes per pixel*/
     LV_FONT_GLYPH_FORMAT_CUSTOM = 0xFF, /**< Custom format*/
 } lv_font_glyph_format_t;
 

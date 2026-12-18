@@ -217,8 +217,13 @@ static void test_ctrl_letters() {
     CHECK_INT(tr(KEY_F, true, true), AK_TRAD_TOGGLE);
     CHECK_INT(tr(KEY_SLASH, false, true), AK_SEARCH);
     CHECK_INT(tr(KEY_SLASH, true, true), AK_HELP);
-    // Ctrl+数字没有定义
+    // Ctrl+1/2 没有定义;Ctrl+3..6 按 tty 原本的字节转发
     CHECK_INT(tr(KEY_1, false, true), 0);
+    CHECK_INT(tr(KEY_2, false, true), 0);
+    CHECK_INT(tr(KEY_3, false, true), 0x1b);
+    CHECK_INT(tr(KEY_4, false, true), 0x1c);
+    CHECK_INT(tr(KEY_5, false, true), 0x1d);
+    CHECK_INT(tr(KEY_6, false, true), 0x1f);
 }
 
 static void test_fullwidth_toggle() {
@@ -293,7 +298,9 @@ static void test_bytes_appkeys() {
     CHECK_STR(bytes_for(kKeyF3, false), "\033OR");
     CHECK_STR(bytes_for(kKeyF4, false), "\033OS");
     CHECK_STR(bytes_for(kKeyF5, false), "\033[15~");
-    CHECK_STR(bytes_for(kKeyF10, false), "\033[21~");
+    // F10 是终端菜单,不进 shell
+    CHECK_STR(bytes_for(kKeyF10, false), "");
+    CHECK_STR(bytes_for(kKeyF11, false), "\033[23~");
     CHECK_STR(bytes_for(kKeyF12, false), "\033[24~");
 }
 
@@ -311,7 +318,8 @@ static void test_bytes_terminal_only() {
     CHECK_STR(bytes_for(kKeyScrollBottom, false), "");
     CHECK_STR(bytes_for(AK_IME_TOGGLE, false), "");
     CHECK_STR(bytes_for(AK_TRAD_TOGGLE, false), "");
-    CHECK_STR(bytes_for(AK_SEARCH, false), "");
+    // Ctrl+/ 在 xterm 里是 0x1f(readline 的 undo)
+    CHECK_STR(bytes_for(AK_SEARCH, false), "\x1f");
     CHECK_STR(bytes_for(AK_HELP, false), "");
 }
 

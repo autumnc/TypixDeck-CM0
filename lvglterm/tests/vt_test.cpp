@@ -1101,6 +1101,26 @@ static void test_csi_ignore() {
     CHECK_STR(vt.row_text(0), "ab");
 }
 
+static void test_csi_resource_limits() {
+    Vt vt(10, 2);
+    feed(vt, "a");
+    std::string s = "\033[";
+    for(int i = 0; i < 100; ++i) s += "0;";
+    s += "0H";  // 超长参数表,整条丢弃;若被执行光标会跳到 0,0 盖掉 a
+    feed(vt, s.c_str());
+    feed(vt, "b");
+    CHECK_STR(vt.row_text(0), "ab");
+
+    Vt vt2(10, 2);
+    feed(vt2, "a");
+    std::string t = "\033[";
+    for(int i = 0; i < 10; ++i) t += " ";
+    t += "H";
+    feed(vt2, t.c_str());
+    feed(vt2, "b");
+    CHECK_STR(vt2.row_text(0), "ab");
+}
+
 static void test_unknown_sequences_ignored() {
     Vt vt(10, 2);
     feed(vt, "a\033[99~b\033[?9999hc");
@@ -1211,6 +1231,7 @@ int main() {
 
     test_osc_and_dcs_ignored();
     test_csi_ignore();
+    test_csi_resource_limits();
     test_unknown_sequences_ignored();
     test_row_text_wide_tail();
     test_display_row_bounds();

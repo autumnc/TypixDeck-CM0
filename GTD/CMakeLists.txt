@@ -104,12 +104,9 @@ target_compile_definitions(typix-gtd PRIVATE
 target_compile_options(typix-gtd PRIVATE
     -Wall -Wextra -Wno-unused-parameter)
 
-# 产物是单个静态 ELF,设备上直接跑,不依赖任何 .so。没有 glib 之后只剩
-# libc/libstdc++/pthread。链接期会报 dlopen/getaddrinfo/getpwuid 的「在静态链接的
-# 程序里使用」警告 —— 不影响。
-if(GTD_STATIC)
-    target_link_options(typix-gtd PRIVATE -static -static-libgcc -static-libstdc++)
-endif()
+# 进程内 librime(「rime直连」)。直连只能链设备上的共享库,所以产物改成动态链接。
+include(${PJOURNAL_SRC}/cmake/typix_rime.cmake)
+typix_enable_direct_rime(typix-gtd)
 target_link_libraries(typix-gtd PRIVATE lvgl freetype m pthread)
 
 install(TARGETS typix-gtd RUNTIME DESTINATION bin)

@@ -65,5 +65,6 @@ set(CMAKE_CXX_FLAGS_INIT "${_common} -nostdinc++ \
 # try_compile 不经过我们的 target,而 sysroot 里只有 .a(没 rsync .so),不静态
 # 就会 "unable to find library -lstdc++ / -lgcc_s"。cross 工具链本来就只为出静态
 # 产物,索性把 LVGLTERM_STATIC 一起钉死,免得两条路各说各话。
-set(LVGLTERM_STATIC ON CACHE BOOL "" FORCE)
-set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld -static -static-libgcc -static-libstdc++")
+set(LVGLTERM_STATIC OFF CACHE BOOL "" FORCE)
+# 输入法直连 librime(共享库),产物必须动态链接 —— 不再加 -static。
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld")

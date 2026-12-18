@@ -16,14 +16,12 @@ namespace {
 // 跨文件也用得到的几个(kAppKey*,main.cpp / input.cpp 那边要判)在 keymap.h 里。
 // 跨文件也用得到的几个(kAppKey*,main.cpp / input.cpp 那边要判)在 keymap.h 里。
 // 方向键那四个也在那边 —— 设置界面要用它们上下左右移。
-constexpr int APP_KEY_CTRL_ENTER = 0x85;
 constexpr int APP_KEY_CTRL_I = 0x8A;
 constexpr int APP_KEY_HOME = 0x8E;
 constexpr int APP_KEY_END = 0x8F;
 constexpr int APP_KEY_PAGE_UP = 0xA0;
 constexpr int APP_KEY_PAGE_DOWN = 0xA1;
 constexpr int APP_KEY_SEARCH = 0xA2;
-constexpr int APP_KEY_HELP = 0xA3;
 constexpr int APP_KEY_REDO = 0xA4;
 
 constexpr int kBigScroll = 1000000;
@@ -125,14 +123,19 @@ int translate(int code, bool shift, bool ctrl, bool alt) {
         // Ctrl+I / Ctrl+M 的字节和 Tab / CR 撞车(都是 0x09 / 0x0d),单独给个码,
         // 这样输入法看到的是「i+Ctrl」「Return+Ctrl」而不是 Tab。
         if(code == KEY_I) return APP_KEY_CTRL_I;
-        if(code == KEY_M || code == KEY_ENTER) return APP_KEY_CTRL_ENTER;
+        if(code == KEY_M || code == KEY_ENTER) return kAppKeyCtrlEnter;
         if(code == KEY_F) return shift ? kAppKeyTradToggle : 0x06;  // Ctrl+F / Ctrl+Shift+F
         if(code == KEY_Z) return shift ? APP_KEY_REDO : 0x1a;         // Ctrl+Z / Ctrl+Shift+Z
-        if(code == KEY_SLASH || code == KEY_QUESTION) return shift ? APP_KEY_HELP : APP_KEY_SEARCH;
+        if(code == KEY_SLASH || code == KEY_QUESTION) return shift ? kAppKeyHelp : APP_KEY_SEARCH;
         // Ctrl+[ 是 vim 里的 Esc,也是 0x1b。输入法把它当 XK_Escape 处理(取消组字)。
         if(code == KEY_LEFTBRACE) return 27;
         if(code == KEY_BACKSLASH) return 0x1c;
         if(code == KEY_RIGHTBRACE) return 0x1d;
+        // Ctrl+1..6 在 pjournal 里是标题快捷键;终端这边按 tty 原本的字节转发。
+        if(code == KEY_3) return 0x1b;
+        if(code == KEY_4) return 0x1c;
+        if(code == KEY_5) return 0x1d;
+        if(code == KEY_6) return 0x1f;
         const int c = letter_of(code);
         if(c) return c - 'a' + 1;
         return 0;
@@ -211,10 +214,12 @@ std::string bytes_for(int key, bool app_cursor_keys) {
     case APP_KEY_PAGE_DOWN: return "\033[6~";
 
     case APP_KEY_CTRL_I: return "\t";
-    case APP_KEY_CTRL_ENTER: return "\r";
+    case kAppKeyCtrlEnter: return "\r";
 
     // 输入法没开(或没组字)的时候 Shift+空格就是个空格,别变成哑键。
     case kAppKeyFullwidthToggle: return " ";
+    // Ctrl+/ 在 xterm 里就是 0x1f(readline 的 undo)。
+    case APP_KEY_SEARCH: return std::string(1, '\x1f');
 
     case kKeyF1: return "\033OP";
     case kKeyF2: return "\033OQ";
@@ -225,14 +230,13 @@ std::string bytes_for(int key, bool app_cursor_keys) {
     case kKeyF7: return "\033[18~";
     case kKeyF8: return "\033[19~";
     case kKeyF9: return "\033[20~";
-    case kKeyF10: return "\033[21~";
     case kKeyF11: return "\033[23~";
     case kKeyF12: return "\033[24~";
     case kKeyInsert: return "\033[2~";
 
     default: break;
     }
-    // 回看、退出、背光、IME *TOGGLE 这些不进 pty
+    // F10(菜单)、回看、退出、背光、IME *TOGGLE 这些不进 pty
     return std::string();
 }
 

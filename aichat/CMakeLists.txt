@@ -119,11 +119,12 @@ target_compile_definitions(aichat PRIVATE
     PJOURNAL_DEFAULT_EXTRA_INPUTS="${PJOURNAL_DEFAULT_EXTRA_INPUTS}"
     PJOURNAL_DEFAULT_TOUCH="${PJOURNAL_DEFAULT_TOUCH}")
 
-# ---- 静态链接 --------------------------------------------------------------
-# 用户要求产物是单个静态 ELF。没有 glib 之后这里只剩 libc/libstdc++/pthread 和
-# OpenSSL,不再需要 glib 家族那套 start-group 的循环依赖展开。
-# 链接期会报 dlopen/getaddrinfo/getpwuid 的「在静态链接的程序里使用」警告 —— 不影响。
-target_link_options(aichat PRIVATE -static -static-libgcc -static-libstdc++)
+# ---- 输入法:进程内 librime(「rime直连」)-----------------------------------
+include(${PJOURNAL_SRC}/cmake/typix_rime.cmake)
+typix_enable_direct_rime(aichat)
+
+# ---- 链接 ------------------------------------------------------------------
+# 直连 librime 只能链设备上的共享库,所以产物改成动态链接(不再 -static)。
 target_link_libraries(aichat PRIVATE
     lvgl freetype m pthread
     -Wl,--start-group ${OPENSSL_STATIC_LDFLAGS} -Wl,--end-group)

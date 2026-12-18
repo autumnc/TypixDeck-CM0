@@ -68,7 +68,8 @@ include_directories(${PJOURNAL_SRC})
 
 set(FT_DISABLE_ZLIB TRUE CACHE BOOL "" FORCE)
 set(FT_DISABLE_BZIP2 TRUE CACHE BOOL "" FORCE)
-set(FT_DISABLE_PNG TRUE CACHE BOOL "" FORCE)
+# CBDT/CBLC 彩色 emoji(NotoColorEmoji)的位图是 PNG 压缩的,关掉 PNG 就解不出来。
+set(FT_DISABLE_PNG FALSE CACHE BOOL "" FORCE)
 set(FT_DISABLE_HARFBUZZ TRUE CACHE BOOL "" FORCE)
 set(FT_DISABLE_BROTLI TRUE CACHE BOOL "" FORCE)
 add_subdirectory(${PJOURNAL_SRC}/third_party/freetype third_party/freetype EXCLUDE_FROM_ALL)
@@ -120,9 +121,9 @@ target_compile_definitions(lvglterm PRIVATE
     LVGLTERM_DEFAULT_EXTRA_INPUTS="${LVGLTERM_DEFAULT_EXTRA_INPUTS}")
 
 # ---- 链接 ------------------------------------------------------------------
+# 进程内 librime(「rime直连」)。直连只能链设备上的共享库,所以产物改成动态链接。
+include(${PJOURNAL_SRC}/cmake/typix_rime.cmake)
+typix_enable_direct_rime(lvglterm)
 target_link_libraries(lvglterm PRIVATE lvgl freetype m pthread)
-if(LVGLTERM_STATIC)
-    target_link_options(lvglterm PRIVATE -static -static-libgcc -static-libstdc++)
-endif()
 
 install(TARGETS lvglterm RUNTIME DESTINATION bin)

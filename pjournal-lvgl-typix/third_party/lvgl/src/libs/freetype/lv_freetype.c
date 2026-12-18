@@ -161,13 +161,16 @@ lv_font_t * lv_freetype_font_create(const char * pathname, lv_freetype_font_rend
     freetype_on_font_set_cbs(dsc);
 
     FT_Face face = dsc->cache_node->face;
-    FT_Set_Pixel_Sizes(face, 0, size);
+    int em_ppem = 0;
+    lv_freetype_select_font_size(face, size, &em_ppem);
 
     lv_font_t * font = &dsc->font;
     font->dsc = dsc;
     font->subpx = LV_FONT_SUBPX_NONE;
-    font->line_height = FT_F26DOT6_TO_INT(face->size->metrics.height);
-    font->base_line = -FT_F26DOT6_TO_INT(face->size->metrics.descender);
+    /* Fixed strikes report metrics at the strike size; bring them to the
+       requested text size (no-op when the requested size equals the strike). */
+    font->line_height = lv_freetype_scale_metric(FT_F26DOT6_TO_INT(face->size->metrics.height), size, em_ppem);
+    font->base_line = lv_freetype_scale_metric(-FT_F26DOT6_TO_INT(face->size->metrics.descender), size, em_ppem);
 
     FT_Fixed scale = face->size->metrics.y_scale;
     int8_t thickness = FT_F26DOT6_TO_INT(FT_MulFix(scale, face->underline_thickness));

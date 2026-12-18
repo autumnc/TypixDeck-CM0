@@ -217,6 +217,9 @@ if(DICT_FCITX5)
     # ui_search.cpp 要 include "typix_ime.h"(在 pjournal 的 include 里,上面已经无条件
     # 挂上了)。改动顺序前先看一眼 build.ninja 里 ui_search.cpp.o 那行的 -I 次序。
     target_compile_definitions(dict_ui PRIVATE DICT_HAS_FCITX5)
+    # 进程内 librime(「rime直连」)。直连只能链设备上的共享库,所以产物改成动态链接。
+    include(${PJOURNAL_SRC}/cmake/typix_rime.cmake)
+    typix_enable_direct_rime(dict_ui)
 endif()
 
 # --- app --------------------------------------------------------------------

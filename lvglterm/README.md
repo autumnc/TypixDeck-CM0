@@ -116,7 +116,7 @@ vim/top/less 这类全屏程序能跑。按 `Launcher/APPS.md` 的 exec 链约�
 
 ## 构建与部署
 
-本机 clang + aarch64 sysroot **静态**交叉编译（板上 4 核 A53 / 400MB 内存，编一次
+本机 clang + aarch64 sysroot 交叉编译（板上 4 核 A53 / 400MB 内存，编一次
 要八分钟，所以不在板上编）：
 
 ```sh
@@ -127,10 +127,8 @@ export SSHPW=... SSH_ASKPASS=/tmp/askpass.sh SSH_ASKPASS_REQUIRE=force
 ./scripts/deploy.sh build      # 只编
 ```
 
-产物必须是 `statically linked` 且 `readelf -d` 里没有 `NEEDED`。从前这条路上必须用
-clang + glibc sysroot,是因为 fcitx5 输入法要静态链 glib(glib 是 glibc 编的,musl 链
-不了)。输入法搬进常驻进程 `typix-imed` 之后本工程**不再链 glib**,理论上可以回到更简
-单的 musl 静态路 —— 这一步本次没做,工具链照旧。
+产物是动态链接的 aarch64 可执行文件，直接链接设备上的 `librime.so.1`（`PJOURNAL_TYPIX_IME_DIRECT_RIME`）。
+从前静态链接那套是为了规避 musl/glib 问题；现在改走 rime 直连，和 pjournal 等其他 app 保持一致。
 
 `scripts/run-on-device.sh` 是手工验证用的：停掉启动器（`sv down launcher`）、起终端、
 从 `/dev/fb0` 抓一帧转 PNG 看效果；`run-on-device.sh stop` 收工把启动器拉回来。
@@ -206,6 +204,10 @@ scrollback=1000
 **换等宽**：设置界面里挑一个,或者 `LVGLTERM_FONT=$HOME/.fonts/NF-Mono.ttf`。比例字体
 也能对齐——每格按 ASCII 最大 `adv_w` 定了格宽、字居中画,但比例字体下字距看着更松。
 
+彩色 emoji 走 `~/.fonts/NotoColorEmoji.ttf`(CBDT/PNG 位图),由共享的 FontManager
+回退链自动挂上;FreeType 必须以 `FT_DISABLE_PNG=FALSE` 编译并链接 libpng/zlib,否则
+字形解不出来,会被回退链里更靠后的单色字体顶替或者变成豆腐。
+
 ## 键位
 
 键盘本身是台面上那套，另外顶上四颗 Consumer 键：
@@ -218,15 +220,19 @@ scrollback=1000
 
 终端里的：
 
+- `F10` 打开终端菜单（返回启动器(关闭会话) / 设置 / 清屏 / 快捷键说明），**不再发给 shell**
+- `Ctrl+Shift+/` 打开快捷键说明浮层，任意键关闭
 - `Shift+PgUp/PgDn` 翻回看、`Shift+Up/Down` 一行一行翻、`Shift+Home/End` 到顶/到底
   （行数在设置里调，默认 1000）
 - `Ctrl+Space` 开关输入法、`Shift+Space` 全角、`Ctrl+Shift+F` 简繁、轻点左 `Shift` 切中英、
   `Ctrl` + 轻点左 `Shift` 切 rime 方案
+- `Ctrl+3..6` 按 tty 原本字节转发；`Ctrl+/` 发 `0x1f`（readline undo）；`F1`–`F9`、`F11`、`F12` 发 VT 序列
 - `Alt+字符` → `ESC` 前缀
 - 按住字母不放 → 键盘固件 `[_SYM]` 层那个符号（和 pjournal / neteasemusic 同一张表）
 
 输入法开着的时候方向键先给 rime 翻候选，它不要才当 `\033[A` 发下去；关掉就是全键直通。
-设置界面开着的时候**所有键都归它**,不会漏进 shell。
+设置界面/终端菜单/快捷键说明开着的时候**所有键都归它**,不会漏进 shell；这时小智语音浮层也会收起来。
+输入法候选条采用紧凑双行布局（编码一行、候选一行、候选间单空格、4px 内边距与零行距），按内容收缩宽高并跟随光标（放不下时翻到光标上方），终端画布底部始终留出候选条高度。
 
 长按 △ 的判据是内核自动重复的第一下（`value==2`,约 250ms）——和字母长按转符号用的是
 同一个信号,手感才对得上。代价是长按进设置时 shell 会先收到一个多余 `Esc`（短按那一下

@@ -1,5 +1,7 @@
 #include "typix_ime.h"
 
+#ifndef PJOURNAL_TYPIX_IME_DIRECT_RIME
+
 #include <cstdio>
 #include <utility>
 
@@ -183,3 +185,5 @@ bool TypixIme::switch_schema() {
 
 void TypixIme::prev_page() { exchange_ok(typix_ime_ipc::kOpPageUp); }
 void TypixIme::next_page() { exchange_ok(typix_ime_ipc::kOpPageDown); }
+
+#endif  // PJOURNAL_TYPIX_IME_DIRECT_RIME
