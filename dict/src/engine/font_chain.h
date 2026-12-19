@@ -53,6 +53,32 @@ private:
     static constexpr uint8_t kMaxFaces = 10;
     Entry entries_[kMaxFaces] = {};
     uint8_t count_ = 0;
+
+    // 逐码点挑 face 的结果缓存(直接映射,冲突即替换)。排版量宽度和渲染落墨会对
+    // 同一个字反复调 fontFor/advance,没有缓存时每次都要扫一遍整条链、逐支加锁查
+    // cmap —— 一页字几千个,这一步能占到重画的很大一部分。
+    struct FaceCacheEntry {
+        uint32_t cp = 0;
+        uint8_t style = 0;
+        uint8_t valid = 0;
+        uint8_t found = 0;  // 链上真有哪支认得这个码点(不是回退到第一支)
+        uint8_t flags = 0;
+        freeink::book::RenderFont *font = nullptr;
+    };
+    struct AdvCacheEntry {
+        uint32_t cp = 0;
+        uint16_t size = 0;
+        uint8_t style = 0;
+        uint8_t valid = 0;
+        int16_t value = 0;
+    };
+    static constexpr uint32_t kCacheSlots = 1024;
+    FaceCacheEntry face_cache_[kCacheSlots] = {};
+    AdvCacheEntry adv_cache_[kCacheSlots] = {};
+
+    void invalidate_caches();
+    freeink::book::RenderFont *resolve_face(uint32_t cp, uint8_t style, uint8_t &flags,
+                                            bool &found);
 };
 
 }  // namespace reader

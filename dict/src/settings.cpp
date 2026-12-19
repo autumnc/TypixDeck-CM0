@@ -86,6 +86,7 @@ std::string Settings::ui_font_file() const { return shared("font_file", ""); }
 std::string Settings::ui_font_bold_file() const { return shared("font_bold_file", ""); }
 
 std::string Settings::library_dir() const { return own("dict_dir", home_dir() + "/Dicts"); }
+void Settings::set_library_dir(const std::string &dir) { set_own("dict_dir", dir); }
 std::string Settings::last_dict() const { return own("last_dict", ""); }
 void Settings::set_last_dict(const std::string &name) { set_own("last_dict", name); }
 

@@ -30,8 +30,9 @@ public:
     std::string own(const std::string &key, const std::string &fallback = "") const;
     void set_own(const std::string &key, const std::string &value);
 
-    // 词典库目录。默认 ~/Dicts,不存在时由 ensure_dirs() 建。
+    // 词典库目录。默认 ~/Dicts。不存在时由界面提示,不由 ensure_dirs() 建。
     std::string library_dir() const;
+    void set_library_dir(const std::string &dir);
     // 上一次用的词典目录名(~/Dicts 下的一级子目录名)。空串 = 还没选过,
     // 由界面挑第一部。
     std::string last_dict() const;

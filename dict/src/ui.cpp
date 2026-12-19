@@ -8,6 +8,7 @@
 #include "settings.h"
 #include "theme.h"
 #include "ui_dict.h"
+#include "ui_edit.h"
 #include "ui_entry.h"
 #include "ui_kit.h"
 #include "ui_library.h"
@@ -218,6 +219,7 @@ void ui_init() {
 
     ui_library::reload();
     ui_search::init();
+    ui_edit::init();
 
     // 开机就用上次选的那部(ui_library::reload 已经按 last_dict 落好光标)。没有
     // 词典就直接停在词典屏 —— 那一屏写着「词典要放哪儿」,比停在搜索屏更说明问题。
@@ -258,6 +260,10 @@ void ui_render() {
     }
 
     if((int32_t)(g_bl_osd_until - app_now_ms()) > 0) backlight_osd_show();
+
+    // 内联编辑器压在所有界面之上,但压在提示条之下 —— 提示条是「给回执」的,
+    // 不该被编辑器盖住。
+    ui_edit::draw(g_layer);
 
     // 内容层是刚建的,会盖在挂在 g_root 上的语音浮层之上 —— 画完抬回来。抬在提示条
     // 之前:提示条是「回执」,照旧压在所有东西上面。
@@ -301,6 +307,14 @@ void ui_handle_key(int key) {
         return;
     default:
         break;
+    }
+
+    // 内联编辑器是模态的:开着的时候键都归它,连没认出来的也吃掉 —— 漏下去就会
+    // 顺手切屏或者把列表选中项挪走。
+    if(ui_edit::active()) {
+        ui_edit::key(key);
+        app_invalidate();
+        return;
     }
 
     // Esc(设备上那个返回键就是它)一律往上一层退:词条屏回搜索,词典/设置回搜索;
@@ -349,6 +363,7 @@ void ui_handle_tap(int x, int y) {
 }
 
 void ui_handle_drag(int dy) {
+    if(ui_edit::active()) return;
     if(g_bl_osd) backlight_osd_hide();
     switch(g_screen) {
     case UiScreen::Search: ui_search::drag(dy); break;

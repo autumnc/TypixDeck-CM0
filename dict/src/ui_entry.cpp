@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace ui_entry {
@@ -29,6 +30,11 @@ int g_pixel_h = 0;
 bool g_dirty = false;
 bool g_visible = false;
 int g_scroll = 0;
+// 画布上现在是按哪个滚动偏移画出来的;滚动时只需要把旧内容整体挪一下,再补画
+// 新露出来的那一条(见 paint)。
+int g_painted_scroll = 0;
+bool g_painted_valid = false;
+bool g_need_full = true;
 std::string g_key;
 
 // 上一帧看到的忙/就绪状态。这两个一变就得重画画布:忙起来要把上一版清掉(那一版
@@ -67,6 +73,7 @@ void canvas_release() {
     g_buffer = dict::Canvas{};
     g_pixel_stride = 0;
     g_pixel_h = 0;
+    g_painted_valid = false;
 }
 
 // 缓冲区尺寸跟视口走。视口变了(改字号把标题栏顶高了、屏幕转了)就整块重建 ——
@@ -95,6 +102,7 @@ void canvas_ensure(lv_obj_t *root) {
         lv_canvas_set_buffer(g_canvas, g_pixels, w, h, LV_COLOR_FORMAT_ARGB8888);
         lv_obj_remove_flag(g_canvas, LV_OBJ_FLAG_SCROLLABLE);
         g_dirty = true;
+        g_need_full = true;
     }
     if(lv_obj_get_parent(g_canvas) != root) lv_obj_set_parent(g_canvas, root);
     lv_obj_set_pos(g_canvas, 0, bar_h());
@@ -102,19 +110,16 @@ void canvas_ensure(lv_obj_t *root) {
     lv_obj_move_to_index(g_canvas, 0);
 }
 
-// 底色铺白:万象指掌整套配色是照着浅色纸面调的(内嵌字体、深棕正文、淡粉标签),
-// 而它的 body 没写 background —— 不铺白的话画布是黑的,正文等于没有。
-void paint() {
-    if(g_canvas == nullptr || g_pixels == nullptr) return;
-    dict::canvas_fill(g_buffer, dict::rgba(255, 255, 255), dict::clip_viewport(g_buffer));
-    // 忙的时候不能碰 session:工作线程正在里面换字体链、重建文档。铺个白的就够了,
-    // 加载态会盖在上面。
-    dict::Session *s = ui_dict::session();
-    if(s != nullptr && !ui_dict::busy()) {
-        const int clamped = std::max(0, std::min(g_scroll, s->max_scroll()));
-        if(clamped != g_scroll) g_scroll = clamped;
-        s->draw(g_buffer, g_scroll);
-    }
+dict::Canvas strip_canvas(int y0, int h) {
+    dict::Canvas c;
+    c.pixels = g_pixels + (size_t)y0 * (size_t)g_pixel_stride;
+    c.width = g_buffer.width;
+    c.height = h;
+    c.stride = g_buffer.stride;
+    return c;
+}
+
+void flush_canvas() {
     // 缓冲区的字节是我们直接写的,LVGL 那份缓存不知道 —— 先让它丢掉旧副本再重画
     // (和 lv_qrcode 更新画布一个套路)。
     lv_image_cache_drop(lv_canvas_get_draw_buf(g_canvas));
@@ -122,31 +127,64 @@ void paint() {
     g_dirty = false;
 }
 
-// 加载态。没有真实进度可报(Session 只给阶段名),所以是「阶段名 + 一串会动的点」;
-// 那串点靠 app_now_ms() 走,不另外起状态机。
-void draw_loading(lv_obj_t *layer) {
-    const int w = ui_screen_w();
-    const int top = bar_h();
-    const int h = view_h();
-    const int pad = ui_px(28);
-    const int box_h = ui_px(140);
-    const int y = top + (h - box_h) / 2;
-
-    ui_kit::box(layer, w / 2 - ui_px(220), y, ui_px(440), box_h, g_theme.bg);
-    ui_kit::box(layer, w / 2 - ui_px(220), y, ui_px(440), 1, g_theme.muted);
-
-    const int dots = (int)((app_now_ms() / 400) % 4);
-    std::string stage = ui_dict::stage();
-    if(stage.empty()) stage = "正在装载";
-    for(int i = 0; i < dots; ++i) stage += ".";
-
-    lv_obj_t *l1 = ui_kit::label(layer, stage, g_theme.fg);
-    lv_obj_align(l1, LV_ALIGN_TOP_MID, 0, y + pad);
-    const std::string key = ui_dict::pending_key();
-    if(!key.empty()) {
-        lv_obj_t *l2 = ui_kit::label(layer, "「" + key + "」", g_theme.muted);
-        lv_obj_align(l2, LV_ALIGN_TOP_MID, 0, y + pad + ui_line_h() + ui_px(10));
+// 底色铺白:万象指掌整套配色是照着浅色纸面调的(内嵌字体、深棕正文、淡粉标签),
+// 而它的 body 没写 background —— 不铺白的话画布是黑的,正文等于没有。
+void paint() {
+    if(g_canvas == nullptr || g_pixels == nullptr) return;
+    const dict::Rgba paper = dict::rgba(255, 255, 255);
+    // 忙的时候不能碰 session:工作线程正在里面换字体链、重建文档。铺个白的就够了,
+    // 加载态会盖在上面。
+    dict::Session *s = ui_dict::session();
+    if(s != nullptr && !ui_dict::busy()) {
+        const int clamped = std::max(0, std::min(g_scroll, s->max_scroll()));
+        if(clamped != g_scroll) {
+            g_scroll = clamped;
+            g_need_full = true;
+        }
+        // 只在滚动时更新画布:把旧像素整体挪 delta 行,新露出来的那一条(底边或顶边)
+        // 按文档坐标局部重画。整屏重排 + 逐字栅格化只留在这条路走不通的时候。
+        const int delta = g_scroll - g_painted_scroll;
+        if(!g_need_full && g_painted_valid) {
+            if(delta == 0) {
+                g_dirty = false;
+                return;
+            }
+            const int h = g_buffer.height;
+            if(std::abs(delta) < h) {
+                if(delta > 0) {
+                    // 向下滚:内容上移,新露出来的是底边一条。
+                    std::memmove(g_pixels, g_pixels + (size_t)delta * (size_t)g_pixel_stride,
+                                 (size_t)(h - delta) * (size_t)g_pixel_stride);
+                    const int y0 = h - delta;
+                    dict::Canvas strip = strip_canvas(y0, delta);
+                    dict::canvas_fill(strip, paper, dict::clip_viewport(strip));
+                    s->draw_region(strip, g_scroll + y0);
+                } else {
+                    // 向上滚:内容下移,新露出来的是顶边一条。
+                    const int d = -delta;
+                    std::memmove(g_pixels + (size_t)d * (size_t)g_pixel_stride, g_pixels,
+                                 (size_t)(h - d) * (size_t)g_pixel_stride);
+                    dict::Canvas strip = strip_canvas(0, d);
+                    dict::canvas_fill(strip, paper, dict::clip_viewport(strip));
+                    s->draw_region(strip, g_scroll);
+                }
+                g_painted_scroll = g_scroll;
+                flush_canvas();
+                return;
+            }
+        }
+        g_need_full = false;
+        dict::canvas_fill(g_buffer, paper, dict::clip_viewport(g_buffer));
+        s->draw(g_buffer, g_scroll);
+        g_painted_scroll = g_scroll;
+        g_painted_valid = true;
+        flush_canvas();
+        return;
     }
+    g_need_full = false;
+    g_painted_valid = false;
+    dict::canvas_fill(g_buffer, paper, dict::clip_viewport(g_buffer));
+    flush_canvas();
 }
 
 // 报错面板。正文那块画布铺的是纸面底色(万象指掌这套是浅色纸、正文是深棕),而界面
@@ -180,6 +218,7 @@ void open_dict(const dict::Dictionary &d) {
     g_fail_msg.clear();
     g_scroll = 0;
     g_dirty = true;
+    g_need_full = true;
 }
 
 void lookup(const std::string &key) {
@@ -188,12 +227,14 @@ void lookup(const std::string &key) {
     g_fail_msg.clear();
     g_scroll = 0;
     g_dirty = true;
+    g_need_full = true;
     ui_dict::lookup(key);
 }
 
 void relayout() {
     ui_dict::relayout(ui_screen_w(), view_h(), entry_font_px());
     g_dirty = true;
+    g_need_full = true;
     app_invalidate();
 }
 
@@ -201,6 +242,7 @@ void refresh_geometry() {
     // 标题栏高度随界面字号变,所以画布要重新量一遍。canvas_ensure 会自己发现尺寸
     // 变了并重建缓冲区。
     g_dirty = true;
+    g_need_full = true;
 }
 
 void render(lv_obj_t *root) {
@@ -212,6 +254,7 @@ void render(lv_obj_t *root) {
         g_saw_busy = busy;
         g_saw_ready = ready;
         g_dirty = true;
+        g_need_full = true;
         // 查完了:这一次到底查到没有由 ui_dict 说了算 —— 判据不能是「名字对上没
         // 对上」,open 完那一下 session 里的 key 本来就是空的。读不出来(LZO/加密/
         // 成环)另有一条原因,那种情况不能说成「没有这个词」。
@@ -267,10 +310,7 @@ void draw(lv_obj_t *layer) {
     }
     ui_kit::box(layer, 0, top - ui_px(2), w, 1, g_theme.muted);
 
-    if(ui_dict::busy()) {
-        draw_loading(layer);
-        return;
-    }
+    if(ui_dict::busy()) return;
     if(!ui_dict::ready()) {
         draw_failure(layer, "打不开这部词典", ui_dict::error());
         return;

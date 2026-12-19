@@ -2,13 +2,17 @@
 
 #include "app.h"
 #include "dict/dict_session.h"
+#include "file_util.h"
 #include "key_codes.h"
 #include "settings.h"
 #include "theme.h"
 #include "ui.h"
 #include "ui_dict.h"
+#include "ui_edit.h"
 #include "ui_entry.h"
 #include "ui_kit.h"
+#include "ui_library.h"
+#include "util.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -19,7 +23,7 @@ namespace ui_settings {
 
 namespace {
 
-enum Row { RowFont = 0, RowDict, RowCache, RowCount };
+enum Row { RowFont = 0, RowDir, RowDict, RowCache, RowCount };
 
 int g_row = RowFont;
 
@@ -50,6 +54,47 @@ void bump_font(int delta) {
     }
     ui_entry::relayout();
     ui_notice("正文字号 " + std::to_string(clamped) + "px");
+}
+
+std::string trim_space(const std::string &s) {
+    size_t lo = 0, hi = s.size();
+    while(lo < hi && (s[lo] == ' ' || s[lo] == '\t' || s[lo] == '\r' || s[lo] == '\n')) ++lo;
+    while(hi > lo && (s[hi - 1] == ' ' || s[hi - 1] == '\t' || s[hi - 1] == '\r' ||
+                      s[hi - 1] == '\n'))
+        --hi;
+    return s.substr(lo, hi - lo);
+}
+
+// 手打的路径宽松一点:剥掉首尾空白,认 ~,相对路径当作家目录下面,再做一次
+// 规范化(去重复斜杠、. 和 ..)。空串表示输入不可用。
+std::string normalize_dir_input(const std::string &raw) {
+    std::string s = trim_space(raw);
+    if(s.empty()) return {};
+    if(s == "~")
+        s = home_dir();
+    else if(s.size() >= 2 && s[0] == '~' && s[1] == '/')
+        s = home_dir() + s.substr(1);
+    if(!is_absolute(s)) s = path_join(home_dir(), s);
+    return path_normalize(s);
+}
+
+void open_dir_editor() {
+    ui_edit::open("词典库目录", g_settings.library_dir(),
+                  [](bool ok, const std::string &text) {
+                      if(!ok) return;
+                      const std::string path = normalize_dir_input(text);
+                      if(path.empty()) {
+                          ui_notice("目录不能为空");
+                          return;
+                      }
+                      g_settings.set_library_dir(path);
+                      ui_library::reload();
+                      if(!dir_exists(path))
+                          ui_notice("目录不存在,请检查:" + path);
+                      else
+                          ui_notice("词典目录已更新");
+                      app_invalidate();
+                  });
 }
 
 std::string human_bytes(size_t bytes) {
@@ -100,10 +145,7 @@ std::string stats_pending_note() {
 
 void clear_cache() {
     dict::Session *s = stats_ready() ? ui_dict::session() : nullptr;
-    if(s == nullptr) {
-        ui_notice(stats_pending_note());
-        return;
-    }
+    if(s == nullptr) return;
     const size_t before = s->image_bytes();
     if(before == 0) {
         ui_notice("图片缓存本来就是空的");
@@ -137,6 +179,10 @@ void draw(lv_obj_t *layer) {
                       ui_kit::hit(ui_screen_w() * 2 / 3, y0, ui_screen_w() - ui_px(12), y1,
                                   [] { bump_font(+1); });
                   });
+
+    // 词典库目录。回车/点按打开底部输入面板,存完立刻重扫词典库。
+    y += draw_row(layer, RowDir, y, "词典目录", g_settings.library_dir(), "回车编辑目录",
+                  [] { open_dir_editor(); });
 
     // 默认词典 = 上次在词典屏里选的那部,开机就用它。这里只指路,选还是去词典屏选
     // (列表在那儿,两边各摆一份只会让「默认」和「当前」对不上)。
@@ -203,7 +249,8 @@ bool key(int key) {
         return false;
     case '\n':
     case '\r':
-        if(g_row == RowDict) ui_go(UiScreen::Library);
+        if(g_row == RowDir) open_dir_editor();
+        else if(g_row == RowDict) ui_go(UiScreen::Library);
         else if(g_row == RowCache) clear_cache();
         else bump_font(+1);
         return true;

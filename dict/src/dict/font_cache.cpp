@@ -123,6 +123,18 @@ bool FontCache::load_bytes(size_t idx, std::vector<uint8_t> &out) const {
     return true;
 }
 
+std::string FontCache::entry_path(size_t idx) const { return bin_path(dir_, idx); }
+std::string FontCache::sfnt_path(size_t idx) const {
+    return dir_ + "/" + std::to_string(idx) + ".sfnt";
+}
+
+bool FontCache::entry_size(size_t idx, size_t &out) const {
+    const int64_t size = file_size(entry_path(idx));
+    if(size <= 0) return false;
+    out = (size_t)size;
+    return true;
+}
+
 void FontCache::put_bytes(size_t idx, const std::vector<uint8_t> &bytes) {
     if(broken_ || committed_) return;
     if(!writing_) {
@@ -176,6 +188,19 @@ bool FontCache::commit() {
         return false;
     }
     committed_ = true;
+    return true;
+}
+
+bool write_font_cache_sfnt(const std::string &path, const void *data, size_t size) {
+    const std::string tmp = path + ".tmp";
+    if(!write_file(tmp, data, size)) {
+        remove_file_if_exists(tmp);
+        return false;
+    }
+    if(rename(tmp.c_str(), path.c_str()) != 0) {
+        remove_file_if_exists(tmp);
+        return false;
+    }
     return true;
 }
 

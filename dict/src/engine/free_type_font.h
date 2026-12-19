@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace reader {
 
@@ -36,6 +37,9 @@ public:
     bool ready() const;
     // 文件路径;从内存建出来的报 "(embedded)"。
     const std::string &path() const;
+    // 把当前 face 的表导出成标准 sfnt(TTF/OTF)字节。WOFF/WOFF2 解压一次后存到
+    // 磁盘,下次就能 mmap 直接用,不必再让 FreeType 解压一遍。
+    bool exportSfnt(std::vector<uint8_t> &out);
     // 这支字体是粗体。两个判据取或:FreeType 的 FT_STYLE_FLAG_BOLD,以及 OS/2 的
     // usWeightClass ≥ 600 —— 后者不能省,设备 ~/.fonts 的 Go-Lava-NF-B.ttf 重量 700
     // 却没设 bold 位。挑系统兜底字体时拿它把粗体那支排到最后,比按字体名猜可靠。

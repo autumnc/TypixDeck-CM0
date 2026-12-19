@@ -91,7 +91,6 @@ bool Session::load_fonts(const std::string &fallback_font, const std::string &ex
     fonts_pending_ = false;
 
     const double started = monotonic_ms();
-    report(progress, "装载内嵌字体");
     font_faces_ =
         fonts_.load(mdd_, font_rules_, fallback_font, extension_font, dict_.css_path);
     // 字体链整批换过了,容器里那条「默认正文链」得重指一遍 —— 上半段 apply_container
@@ -212,11 +211,14 @@ int Session::max_scroll() const {
 }
 
 void Session::draw(const Canvas &c, int scroll_y) {
+    draw_region(c, std::max(0, std::min(scroll_y, max_scroll())));
+}
+
+void Session::draw_region(const Canvas &c, int doc_y) {
     if(!doc_ || c.pixels == nullptr) return;
-    const int clamped = std::max(0, std::min(scroll_y, max_scroll()));
     // 掉豆腐/缺图的计数按「这一版」算,所以先清零再画(不去累加历次滚动)。
     container_.reset_stats();
-    container_.draw_document(doc_, c, clamped);
+    container_.draw_document(doc_, c, doc_y);
     missing_glyphs_ = container_.missing_glyphs();
     missing_images_ = container_.missing_images();
 }

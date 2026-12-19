@@ -4,10 +4,16 @@
 #include FT_FREETYPE_H
 #include FT_TRUETYPE_TABLES_H
 
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace reader {
 
@@ -33,6 +39,28 @@ int16_t clamp16(long v) {
 // 26.6 定点四舍五入到整数像素。
 int16_t from266(FT_Pos v) { return clamp16((static_cast<long>(v) + 32) >> 6); }
 
+uint32_t sfnt_sum(const uint8_t *p, size_t n) {
+    uint32_t sum = 0;
+    for(size_t i = 0; i < n; i += 4) {
+        uint32_t word = 0;
+        for(size_t j = 0; j < 4; ++j) word = (word << 8) | (i + j < n ? p[i + j] : 0);
+        sum += word;
+    }
+    return sum;
+}
+
+void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v >> 24);
+    p[1] = static_cast<uint8_t>(v >> 16);
+    p[2] = static_cast<uint8_t>(v >> 8);
+    p[3] = static_cast<uint8_t>(v);
+}
+
+void put_be16(uint8_t *p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v >> 8);
+    p[1] = static_cast<uint8_t>(v);
+}
+
 // 字形缓存上限。一个字号下的常用汉字也就几千个,撞到顶说明这页确实要这么多
 // 字形,清一次重来 —— 和上游 TtfFont 撞满 arena 就 flush 是同一个策略。
 constexpr size_t kMaxCachedGlyphs = 4096;
@@ -47,6 +75,9 @@ struct FreeTypeFont::Impl {
     std::string path;
     // 从内存建出来的 face:path 报个占位,真正的字节由调用方持有。
     bool memory = false;
+    // 路径字体用 mmap 喂给 FreeType,省掉整文件读进堆的拷贝;映射要活到 face 死。
+    void *mapped = nullptr;
+    size_t mapped_len = 0;
 
     // 排版在 worker 线程、渲染在主线程,两边都会碰 face —— FT_Face 不是可重入的
     // (FT_Set_Pixel_Sizes 改的就是它本身),所有 FT 调用都在这个锁下面。
@@ -72,6 +103,7 @@ struct FreeTypeFont::Impl {
 
     ~Impl() {
         if(face != nullptr) FT_Done_Face(face);
+        if(mapped != nullptr) munmap(mapped, mapped_len);
     }
 
     // 下面几个都要求调用方已经持有 mu。
@@ -133,8 +165,38 @@ bool FreeTypeFont::init(const std::string &path, int face_index) {
     if(impl_->face != nullptr) return false;
     FT_Library lib = library();
     if(lib == nullptr) return false;
-    // FT_New_Face 会把整份文件读进内存(十几 MB 的中文字体也就十几 MB,设备上
-    // 有几百 MB 可用)。要再省得上 FT_Open_Stream 自己接 pread,先不做。
+    // 路径字体优先 mmap 再交给 FT_New_Memory_Face:系统兜底字体动辄二三十 MB,
+    // FT_New_Face 会把整份文件读进堆,而实际建 face 只碰得到 cmap/name 那几页。
+    // 映射由 Impl 持有到 FT_Done_Face 之后再解除。
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if(fd >= 0) {
+        struct stat st {};
+        if(fstat(fd, &st) == 0 && st.st_size > 0) {
+            const size_t len = (size_t)st.st_size;
+            void *mapped = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
+            if(mapped != MAP_FAILED) {
+                if(FT_New_Memory_Face(lib, static_cast<const FT_Byte *>(mapped),
+                                      static_cast<FT_Long>(len), face_index,
+                                      &impl_->face) == 0) {
+                    close(fd);
+                    impl_->mapped = mapped;
+                    impl_->mapped_len = len;
+                    if(!FT_IS_SCALABLE(impl_->face)) {
+                        FT_Done_Face(impl_->face);
+                        impl_->face = nullptr;
+                        munmap(mapped, len);
+                        impl_->mapped = nullptr;
+                        impl_->mapped_len = 0;
+                        return false;
+                    }
+                    impl_->path = path;
+                    return true;
+                }
+                munmap(mapped, len);
+            }
+        }
+        close(fd);
+    }
     if(FT_New_Face(lib, path.c_str(), face_index, &impl_->face) != 0) {
         impl_->face = nullptr;
         return false;
@@ -172,6 +234,86 @@ bool FreeTypeFont::initMemory(const uint8_t *data, size_t len, int face_index) {
 bool FreeTypeFont::ready() const { return impl_->face != nullptr; }
 
 const std::string &FreeTypeFont::path() const { return impl_->path; }
+
+bool FreeTypeFont::exportSfnt(std::vector<uint8_t> &out) {
+    Impl &impl = *impl_;
+    if(impl.face == nullptr) return false;
+    std::lock_guard<std::mutex> lock(impl.mu);
+
+    struct Table {
+        uint32_t tag = 0;
+        size_t len = 0;
+        size_t offset = 0;
+    };
+    std::vector<Table> tables;
+    for(FT_UInt i = 0;; ++i) {
+        FT_ULong tag = 0;
+        FT_ULong len = 0;
+        if(FT_Sfnt_Table_Info(impl.face, i, &tag, &len) != 0) break;
+        if(len == 0) continue;
+        Table t;
+        t.tag = static_cast<uint32_t>(tag);
+        t.len = static_cast<size_t>(len);
+        tables.push_back(t);
+    }
+    if(tables.size() < 4 || tables.size() > 0xFFFF) return false;
+    std::sort(tables.begin(), tables.end(),
+              [](const Table &a, const Table &b) { return a.tag < b.tag; });
+
+    bool has_cff = false;
+    bool has_glyf = false;
+    for(const Table &t : tables) {
+        if(t.tag == 0x43464620u || t.tag == 0x43464632u) has_cff = true;  // CFF / CFF2
+        if(t.tag == 0x676C7966u) has_glyf = true;                        // glyf
+    }
+    const uint32_t flavor =
+        (has_cff && !has_glyf) ? 0x4F54544Fu : 0x00010000u;  // OTTO / TrueType
+
+    const size_t n = tables.size();
+    uint64_t total = 12 + 16 * n;
+    for(Table &t : tables) {
+        t.offset = static_cast<size_t>(total);
+        total += (t.len + 3) & ~static_cast<size_t>(3);
+        if(total > 0xFFFFFFFFu) return false;
+    }
+    std::vector<uint8_t> file(static_cast<size_t>(total), 0);
+    put_be32(&file[0], flavor);
+    put_be16(&file[4], static_cast<uint16_t>(n));
+    size_t entry_selector = 0;
+    while((static_cast<size_t>(1) << (entry_selector + 1)) <= n) ++entry_selector;
+    const size_t search_range = static_cast<size_t>(1) << (entry_selector + 4);
+    put_be16(&file[6], static_cast<uint16_t>(search_range));
+    put_be16(&file[8], static_cast<uint16_t>(entry_selector));
+    put_be16(&file[10], static_cast<uint16_t>(n * 16 - search_range));
+
+    size_t head_offset = 0;
+    for(size_t i = 0; i < n; ++i) {
+        const Table &t = tables[i];
+        uint8_t *dst = &file[t.offset];
+        FT_ULong got = static_cast<FT_ULong>(t.len);
+        if(FT_Load_Sfnt_Table(impl.face, t.tag, 0, dst, &got) != 0 ||
+           got != static_cast<FT_ULong>(t.len)) {
+            out.clear();
+            return false;
+        }
+        if(t.tag == 0x68656164u && t.len >= 12) {  // head
+            // head 的 checkSumAdjustment 要在算表校验和时按 0 计。
+            dst[8] = dst[9] = dst[10] = dst[11] = 0;
+            head_offset = t.offset;
+        }
+        const uint32_t checksum = sfnt_sum(dst, (t.len + 3) & ~static_cast<size_t>(3));
+        uint8_t *rec = &file[12 + 16 * i];
+        put_be32(rec + 0, t.tag);
+        put_be32(rec + 4, checksum);
+        put_be32(rec + 8, static_cast<uint32_t>(t.offset));
+        put_be32(rec + 12, static_cast<uint32_t>(t.len));
+    }
+    if(head_offset == 0) return false;
+    const uint32_t adjustment = 0xB1B0AFBAu - sfnt_sum(file.data(), file.size());
+    put_be32(&file[head_offset + 8], adjustment);
+    out.swap(file);
+    return true;
+}
 
 bool FreeTypeFont::bold() const {
     if(impl_->face == nullptr) return false;

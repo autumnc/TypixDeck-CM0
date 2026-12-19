@@ -38,6 +38,12 @@ public:
     // 第 idx 条规则的字节。只在 valid() 为真时调。
     bool load_bytes(size_t idx, std::vector<uint8_t> &out) const;
 
+    // 懒加载用:某条规则在缓存里的 .bin 路径与大小(不存在给 false)。
+    std::string entry_path(size_t idx) const;
+    // 解压后的 sfnt 旁文件(可选;存在时懒加载直接 mmap 它)。
+    std::string sfnt_path(size_t idx) const;
+    bool entry_size(size_t idx, size_t &out) const;
+
     // 攒一份新的。对每条规则要么 put_bytes(取到字节了)要么 put_missing(资源不在
     // mdd 里、或建 face 失败)—— 逐条、按序调。commit() 之前什么都不落正式目录。
     void put_bytes(size_t idx, const std::vector<uint8_t> &bytes);
@@ -62,5 +68,8 @@ std::string font_cache_root();
 // mdd 与 css 的「路径 + 大小 + 修改时间」→ 一个目录名。内容一变,名字就变。
 // css_path 可以给空串(词典没有 CSS)。
 std::string font_cache_key(const std::string &mdd_path, const std::string &css_path);
+
+// 原子地把解压后的 sfnt 写到 sfnt 路径(先写 .tmp 再 rename)。
+bool write_font_cache_sfnt(const std::string &path, const void *data, size_t size);
 
 }  // namespace dict

@@ -156,6 +156,7 @@ MdxDict::~MdxDict() = default;
 bool MdxDict::open(const std::string &path) {
     doc_.reset();
     entries_.clear();
+    owned_keys_.clear();
     cached_rid_ = -1;
     cached_pairs_.clear();
     error_.clear();
@@ -205,8 +206,11 @@ bool MdxDict::open(const std::string &path) {
         }
         entries_.push_back(e);
     }
-    std::stable_sort(entries_.begin(), entries_.end(),
-                     [](const Entry &a, const Entry &b) { return *a.key < *b.key; });
+    // UTF-8 的原生键列表一般本来就是排好序的:先 O(n) 检查一遍,已有序就不做
+    // O(n log n) 的 stable_sort(大词典打开时能省下不少时间和一份临时数组)。
+    const auto key_less = [](const Entry &a, const Entry &b) { return *a.key < *b.key; };
+    if(!std::is_sorted(entries_.begin(), entries_.end(), key_less))
+        std::stable_sort(entries_.begin(), entries_.end(), key_less);
 
     doc_ = std::move(doc);
     return true;

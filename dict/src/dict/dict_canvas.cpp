@@ -48,25 +48,6 @@ Radii clamp_radii(const Radii &rd, int w, int h) {
 
 }  // namespace
 
-void canvas_blend_px(uint8_t *dst, Rgba color, uint32_t cov) {
-    if(cov == 0) return;
-    const uint32_t a = (((color >> 24) & 0xFF) * cov + 127) / 255;
-    if(a == 0) return;
-    if(a == 255) {
-        dst[0] = (uint8_t)(color & 0xFF);
-        dst[1] = (uint8_t)((color >> 8) & 0xFF);
-        dst[2] = (uint8_t)((color >> 16) & 0xFF);
-        dst[3] = 255;
-        return;
-    }
-    // 目标一开始是不透明的纸色,所以 alpha 只往 255 走。
-    const uint32_t inv = 255 - a;
-    dst[0] = (uint8_t)((dst[0] * inv + (color & 0xFF) * a) / 255);
-    dst[1] = (uint8_t)((dst[1] * inv + ((color >> 8) & 0xFF) * a) / 255);
-    dst[2] = (uint8_t)((dst[2] * inv + ((color >> 16) & 0xFF) * a) / 255);
-    dst[3] = (uint8_t)((dst[3] * inv + 255 * a) / 255);
-}
-
 void canvas_fill(const Canvas &c, Rgba color, const Clip &clip) {
     canvas_fill_rect(c, clip.x0, clip.y0, clip.x1 - clip.x0, clip.y1 - clip.y0, color, clip);
 }
@@ -76,9 +57,14 @@ void canvas_fill_rect(const Canvas &c, int x, int y, int w, int h, Rgba color, c
     const int x0 = std::max(x, clip.x0), x1 = std::min(x + w, clip.x1);
     const int y0 = std::max(y, clip.y0), y1 = std::min(y + h, clip.y1);
     if(x0 >= x1 || y0 >= y1) return;
+    const bool opaque = ((color >> 24) & 0xFF) == 255;
     for(int yy = y0; yy < y1; ++yy) {
         uint8_t *dst = c.pixels + (size_t)yy * c.stride + (size_t)x0 * 4;
-        for(int xx = x0; xx < x1; ++xx, dst += 4) canvas_blend_px(dst, color, 255);
+        if(opaque) {
+            fill_span_opaque(dst, x1 - x0, color);
+        } else {
+            for(int xx = x0; xx < x1; ++xx, dst += 4) canvas_blend_px(dst, color, 255);
+        }
     }
 }
 
@@ -86,6 +72,7 @@ void canvas_fill_round(const Canvas &c, int x, int y, int w, int h, const Radii 
                        Rgba color, const Clip &clip) {
     if(w <= 0 || h <= 0 || ((color >> 24) & 0xFF) == 0) return;
     const Radii rd = clamp_radii(radii_in, w, h);
+    const bool opaque = ((color >> 24) & 0xFF) == 255;
     const int y0 = std::max(y, clip.y0), y1 = std::min(y + h, clip.y1);
     if(y0 >= y1) return;
     for(int yy = y0; yy < y1; ++yy) {
@@ -95,7 +82,11 @@ void canvas_fill_round(const Canvas &c, int x, int y, int w, int h, const Radii 
         const int r = std::min(x + w - s.r, clip.x1);
         if(l >= r) continue;
         uint8_t *dst = c.pixels + (size_t)yy * c.stride + (size_t)l * 4;
-        for(int xx = l; xx < r; ++xx, dst += 4) canvas_blend_px(dst, color, 255);
+        if(opaque) {
+            fill_span_opaque(dst, r - l, color);
+        } else {
+            for(int xx = l; xx < r; ++xx, dst += 4) canvas_blend_px(dst, color, 255);
+        }
     }
 }
 
@@ -127,6 +118,15 @@ void canvas_border(const Canvas &c, int x, int y, int w, int h, const BorderSide
     const int y0 = std::max(y, clip.y0), y1 = std::min(y + h, clip.y1);
     const int top_end = y + std::max(0, b.top.width);
     const int bottom_beg = y + h - std::max(0, b.bottom.width);
+    auto draw_hspan = [&](int yy, int l, int r, Rgba col) {
+        if(l >= r) return;
+        uint8_t *dst = c.pixels + (size_t)yy * c.stride + (size_t)l * 4;
+        if(((col >> 24) & 0xFF) == 255) {
+            fill_span_opaque(dst, r - l, col);
+        } else {
+            for(int xx = l; xx < r; ++xx, dst += 4) canvas_blend_px(dst, col, 255);
+        }
+    };
     for(int yy = y0; yy < y1; ++yy) {
         Span o{}, in{};
         round_span(outer_rd, y, h, yy, o);
@@ -142,21 +142,12 @@ void canvas_border(const Canvas &c, int x, int y, int w, int h, const BorderSide
         const bool in_bottom = b.bottom.visible && yy >= bottom_beg;
         if(in_top || in_bottom) {  // 上下边框整行铺满,拐角归它
             const Rgba col = in_top ? b.top.color : b.bottom.color;
-            const int l = std::max(ol, clip.x0), r = std::min(orr, clip.x1);
-            uint8_t *dst = c.pixels + (size_t)yy * c.stride + (size_t)l * 4;
-            for(int xx = l; xx < r; ++xx, dst += 4) canvas_blend_px(dst, col, 255);
+            draw_hspan(yy, std::max(ol, clip.x0), std::min(orr, clip.x1), col);
             continue;
         }
-        if(b.left.visible) {
-            const int l = std::max(ol, clip.x0), r = std::min(il, clip.x1);
-            uint8_t *dst = c.pixels + (size_t)yy * c.stride + (size_t)l * 4;
-            for(int xx = l; xx < r; ++xx, dst += 4) canvas_blend_px(dst, b.left.color, 255);
-        }
-        if(b.right.visible) {
-            const int l = std::max(ir, clip.x0), r = std::min(orr, clip.x1);
-            uint8_t *dst = c.pixels + (size_t)yy * c.stride + (size_t)l * 4;
-            for(int xx = l; xx < r; ++xx, dst += 4) canvas_blend_px(dst, b.right.color, 255);
-        }
+        if(b.left.visible) draw_hspan(yy, std::max(ol, clip.x0), std::min(il, clip.x1), b.left.color);
+        if(b.right.visible)
+            draw_hspan(yy, std::max(ir, clip.x0), std::min(orr, clip.x1), b.right.color);
     }
 }
 
@@ -166,6 +157,30 @@ void canvas_glyph(const Canvas &c, const uint8_t *cov, int w, int h, int x, int 
     const int x0 = std::max(x, clip.x0), x1 = std::min(x + w, clip.x1);
     const int y0 = std::max(y, clip.y0), y1 = std::min(y + h, clip.y1);
     if(x0 >= x1 || y0 >= y1) return;
+    const uint32_t ca = (color >> 24) & 0xFF;
+    const uint32_t cb = color & 0xFF, cg = (color >> 8) & 0xFF, cr = (color >> 16) & 0xFF;
+    if(ca == 255) {
+        // 最常见的一路:不透明墨色,覆盖率就是 alpha。省掉每像素算 alpha 的乘除。
+        const uint32_t px = pack_px(color);
+        for(int yy = y0; yy < y1; ++yy) {
+            const uint8_t *src = cov + (size_t)(yy - y) * w + (x0 - x);
+            uint8_t *dst = c.pixels + (size_t)yy * c.stride + (size_t)x0 * 4;
+            for(int xx = x0; xx < x1; ++xx, ++src, dst += 4) {
+                const uint32_t a = *src;
+                if(a == 0) continue;
+                if(a == 255) {
+                    std::memcpy(dst, &px, sizeof(px));
+                    continue;
+                }
+                const uint32_t inv = 255 - a;
+                dst[0] = (uint8_t)div255_floor(dst[0] * inv + cb * a);
+                dst[1] = (uint8_t)div255_floor(dst[1] * inv + cg * a);
+                dst[2] = (uint8_t)div255_floor(dst[2] * inv + cr * a);
+                dst[3] = (uint8_t)div255_floor(dst[3] * inv + 255 * a);
+            }
+        }
+        return;
+    }
     for(int yy = y0; yy < y1; ++yy) {
         const uint8_t *src = cov + (size_t)(yy - y) * w + (x0 - x);
         uint8_t *dst = c.pixels + (size_t)yy * c.stride + (size_t)x0 * 4;

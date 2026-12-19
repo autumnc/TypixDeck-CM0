@@ -47,12 +47,15 @@ set(ENV{PKG_CONFIG_LIBDIR} "${DICT_SYSROOT}/usr/lib/pkgconfig:${DICT_SYSROOT}/us
 set(ENV{PKG_CONFIG_PATH} "")
 
 set(_common "--target=${_triple} --gcc-toolchain=${DICT_SYSROOT}/usr")
-set(CMAKE_C_FLAGS_INIT "${_common}")
+# TypixDeck 是 Cortex-A53(ARMv8.0-A + CRC),默认通用 armv8-a 调度对 A53 的
+# 流水线和除法比这一条保守得多。指定目标后编译器才敢用 A53 的成本模型做调度。
+set(_arch "-march=armv8-a+crc -mtune=cortex-a53 -flto=thin")
+set(CMAKE_C_FLAGS_INIT "${_common} ${_arch}")
 # LVGL 里有几个 .S(NEON/helium 混合),它们走的是 CMAKE_ASM_*。不给 ASM 也加上
 # --target 的话汇编器按宿主 x86_64 出 .o,链接时就是
 # "lv_blend_neon.S.o is incompatible with aarch64linux"。
 set(CMAKE_ASM_FLAGS_INIT "${_common}")
-set(CMAKE_CXX_FLAGS_INIT "${_common} -nostdinc++ \
+set(CMAKE_CXX_FLAGS_INIT "${_common} ${_arch} -nostdinc++ \
 -isystem ${DICT_SYSROOT}/usr/include/c++/${_cxxver} \
 -isystem ${DICT_SYSROOT}/usr/include/c++/${_cxxver}/${_triple}")
 
@@ -65,4 +68,4 @@ set(CMAKE_CXX_FLAGS_INIT "${_common} -nostdinc++ \
 # 产物,索性把 DICT_STATIC 一起钉死,免得两条路各说各话。
 set(DICT_STATIC OFF CACHE BOOL "" FORCE)
 # 输入法直连 librime(共享库),产物必须动态链接 —— 不再加 -static。
-set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld -flto=thin")

@@ -183,6 +183,7 @@ set(DICT_UI_SRCS
     src/theme.cpp
     src/ui.cpp
     src/ui_dict.cpp
+    src/ui_edit.cpp
     src/ui_entry.cpp
     src/ui_kit.cpp
     src/ui_library.cpp

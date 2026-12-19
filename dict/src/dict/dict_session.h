@@ -107,6 +107,9 @@ public:
     // 把当前词条画到画布上。画布尺寸必须等于视口(container 的 viewport 是排版时
     // 定下的,画布跟着它走)。scroll_y 自动夹进 [0, max_scroll()]。
     void draw(const Canvas &c, int scroll_y);
+    // 局部重画:画布可以是视口里的一条(比如滚动后新露出来的那条),doc_y 是这条
+    // 画布顶行对应的文档坐标(不夹取 —— 滚动增量重画要画到 max_scroll 以下)。
+    void draw_region(const Canvas &c, int doc_y);
 
     // 上一版画完的缺字/缺图数(诊断)。reset_stats 只在「换了一版要重新数」时调。
     size_t missing_glyphs() const { return missing_glyphs_; }

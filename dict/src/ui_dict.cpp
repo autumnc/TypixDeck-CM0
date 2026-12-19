@@ -73,9 +73,9 @@ struct FontPaths {
 const FontPaths &font_paths() {
     static const FontPaths paths = [] {
         FontPaths p;
-        const std::vector<std::string> dirs = font_dirs();
-        p.fallback = dict::find_fallback_font(dirs);
-        p.extension = dict::find_extension_font(dirs);
+        const dict::SystemFonts found = dict::find_system_fonts(font_dirs());
+        p.fallback = found.fallback;
+        p.extension = found.extension;
         return p;
     }();
     return paths;
@@ -105,7 +105,6 @@ void handle(const Job &job) {
     try {
         switch(job.kind) {
         case Job::Kind::Open: {
-            const FontPaths &paths = font_paths();
             const auto progress = [](const std::string &stage) {
                 app_post([stage] {
                     g_stage = stage;
@@ -123,11 +122,13 @@ void handle(const Job &job) {
             if(!ok) break;
 
             // 下半段:内嵌字体。这一段才是十几秒的那一段,而搜索屏在这期间已经能
-            // 打字、看候选了 —— 拆两段就是为了这里。
+            // 打字、看候选了 —— 拆两段就是为了这里。系统字体的挑选推到索引就绪
+            // 之后再做,别让它挡在搜索屏前面。
             //
             // 失败不往上抛:装不上字体链里还有兜底字体,正文照样看,只是样式和内嵌
             // 字体没了 —— 为这个把整部词典判成「打不开」不值当。但得说一声:不说的话
             // 用户只看到「怎么字这么丑」,查不出原因。(ui_notice 自己就是投给主线程的。)
+            const FontPaths &paths = font_paths();
             try {
                 s.load_fonts(paths.fallback, paths.extension, progress);
             } catch(std::exception &ex) {
@@ -252,12 +253,31 @@ void lookup(const std::string &key) {
 
 void relayout(int width, int height, int font_px) {
     if(!g_ready) return;
+    g_font_px = font_px;
+    ensure_worker();
+    bool merged = false;
+    {
+        std::lock_guard<std::mutex> lock(g_job_mutex);
+        // 连续按「+/-」时队列里往往积了好几个 Relayout。它们都只是「按最新字号重建
+        // 一遍文档」,后一个覆盖前一个即可 —— 合并成最后一个,不重复 +outstanding。
+        if(!g_jobs.empty() && g_jobs.back().kind == Job::Kind::Relayout) {
+            Job &pending = g_jobs.back();
+            pending.width = width;
+            pending.height = height;
+            pending.font_px = font_px;
+            merged = true;
+        }
+    }
+    if(merged) {
+        g_job_cv.notify_one();
+        app_invalidate();
+        return;
+    }
     Job job;
     job.kind = Job::Kind::Relayout;
     job.width = width;
     job.height = height;
     job.font_px = font_px;
-    g_font_px = font_px;
     enqueue(std::move(job));
     app_invalidate();
 }

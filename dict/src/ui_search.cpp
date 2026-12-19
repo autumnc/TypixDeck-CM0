@@ -2,7 +2,9 @@
 
 #include "app.h"
 #include "dict/dict_session.h"
+#include "file_util.h"
 #include "key_codes.h"
+#include "settings.h"
 #include "theme.h"
 #include "ui.h"
 #include "ui_dict.h"
@@ -24,6 +26,7 @@ namespace ui_search {
 namespace {
 
 constexpr size_t kMaxCandidates = 200;
+constexpr size_t kMaxHistory = 20;
 
 std::string g_query;
 // 光标是 g_query 里的字节下标,永远落在 UTF-8 边界上 —— 左右按码点走、退格删一个
@@ -33,6 +36,7 @@ int g_cursor = 0;
 // 但也没必要每帧都问。
 std::string g_scanned;
 std::vector<std::string> g_cands;
+std::vector<std::string> g_history;
 int g_sel = 0;
 int g_offset = 0;  // 列表顶部被推上去了多少像素
 
@@ -45,8 +49,57 @@ int input_y() { return bar_h() + ui_px(8); }
 int list_top() { return input_y() + input_h() + ui_px(8); }
 int list_bottom() { return ui_screen_h() - ui_px(12); }
 int row_h() { return ui_line_h() + ui_px(8); }
-int view_h() { return std::max(0, list_bottom() - list_top()); }
-int rows_per_page() { return std::max(1, view_h() / row_h()); }
+int section_h() { return ui_line_h() + ui_px(6); }
+
+bool history_mode() { return g_query.empty() && !g_history.empty(); }
+const std::vector<std::string> &shown_items() {
+    return g_query.empty() ? g_history : g_cands;
+}
+int item_count() { return (int)shown_items().size(); }
+int items_top() { return history_mode() ? list_top() + section_h() : list_top(); }
+int items_view_h() { return std::max(0, list_bottom() - items_top()); }
+int rows_per_page() { return std::max(1, items_view_h() / row_h()); }
+
+std::string history_path() { return g_settings.data_dir() + "/search_history"; }
+
+void load_history() {
+    g_history.clear();
+    const std::string text = read_whole_file(history_path());
+    size_t start = 0;
+    while(start < text.size() && g_history.size() < kMaxHistory) {
+        size_t end = text.find('\n', start);
+        if(end == std::string::npos) end = text.size();
+        std::string line = text.substr(start, end - start);
+        while(!line.empty() && line.back() == '\r') line.pop_back();
+        if(!line.empty() &&
+           std::find(g_history.begin(), g_history.end(), line) == g_history.end())
+            g_history.push_back(std::move(line));
+        start = end + 1;
+    }
+}
+
+void save_history() {
+    std::string text;
+    for(const std::string &item : g_history) {
+        text += one_line(item);
+        text += '\n';
+    }
+    safe_write_file(history_path(), text);
+}
+
+void remember(const std::string &term) {
+    if(term.empty()) return;
+    const std::string stored = one_line(term);
+    if(stored.empty()) return;
+    g_history.erase(std::remove(g_history.begin(), g_history.end(), stored), g_history.end());
+    g_history.insert(g_history.begin(), stored);
+    if(g_history.size() > kMaxHistory) g_history.resize(kMaxHistory);
+    save_history();
+    if(g_query.empty()) {
+        g_sel = 0;
+        g_offset = 0;
+    }
+}
 
 int next_boundary(const std::string &s, int i) {
     const int n = (int)s.size();
@@ -82,12 +135,12 @@ int measure_width(const char *text) {
 #endif
 
 void ensure_visible_forward() {
-    const int vh = view_h();
+    const int vh = items_view_h();
     if(vh <= 0) return;
     const int rh = row_h();
     if(g_sel * rh < g_offset) g_offset = g_sel * rh;
     if((g_sel + 1) * rh > g_offset + vh) g_offset = (g_sel + 1) * rh - vh;
-    const int max_off = std::max(0, (int)g_cands.size() * rh - vh);
+    const int max_off = std::max(0, item_count() * rh - vh);
     g_offset = std::max(0, std::min(g_offset, max_off));
 }
 
@@ -100,6 +153,7 @@ void rescan() {
     dict::Session *s = ui_dict::session();
     if(s == nullptr || g_query.empty()) {
         g_sel = 0;
+        ensure_visible_forward();
         return;
     }
     g_cands = s->prefix(g_query, kMaxCandidates);
@@ -130,16 +184,27 @@ void erase_after_cursor() {
 }
 
 void move_sel(int delta) {
-    if(g_cands.empty()) return;
+    const int n = item_count();
+    if(n <= 0) return;
     g_sel += delta;
-    g_sel = std::max(0, std::min(g_sel, (int)g_cands.size() - 1));
+    g_sel = std::max(0, std::min(g_sel, n - 1));
     ensure_visible_forward();
 }
 
 void choose(int idx) {
     if(idx < 0 || idx >= (int)g_cands.size()) return;
     g_sel = idx;
-    ui_entry::lookup(g_cands[idx]);
+    const std::string term = g_cands[(size_t)idx];
+    remember(term);
+    ui_entry::lookup(term);
+    ui_go(UiScreen::Entry);
+}
+
+void choose_history(int idx) {
+    if(idx < 0 || idx >= (int)g_history.size()) return;
+    const std::string term = g_history[(size_t)idx];
+    remember(term);
+    ui_entry::lookup(term);
     ui_go(UiScreen::Entry);
 }
 
@@ -172,6 +237,7 @@ void init() {
     g_cands.clear();
     g_sel = 0;
     g_offset = 0;
+    load_history();
 }
 
 void tick() {
@@ -195,8 +261,9 @@ void set_query(const std::string &text) {
 
 const std::string &selected() {
     static const std::string empty;
-    if(g_cands.empty()) return empty;
-    return g_cands[(size_t)g_sel];
+    const std::vector<std::string> &items = shown_items();
+    if(g_sel < 0 || g_sel >= (int)items.size()) return empty;
+    return items[(size_t)g_sel];
 }
 
 void draw(lv_obj_t *layer) {
@@ -315,15 +382,35 @@ void draw(lv_obj_t *layer) {
             lv_obj_set_pos(l2, ui_px(24), top + ui_px(16) + ui_line_h() + ui_px(8));
         }
     } else if(g_query.empty()) {
-        const int y = top + ui_px(16);
-        lv_obj_t *l =
-            ui_kit::label(layer, "输入词条开头的一两个字,底下就列出候选", g_theme.muted);
-        lv_obj_set_pos(l, ui_px(24), y);
-        // 起始屏就这一处能写字,把按键说明挂在这儿 —— 别处都挤满了。
-        lv_obj_t *k1 = ui_kit::label(layer, "Tab 切到词典 / 设置", g_theme.muted);
-        lv_obj_set_pos(k1, ui_px(24), y + (ui_line_h() + ui_px(8)) * 2);
-        lv_obj_t *k2 = ui_kit::label(layer, "Ctrl+Space 中英文", g_theme.muted);
-        lv_obj_set_pos(k2, ui_px(24), y + (ui_line_h() + ui_px(8)) * 3);
+        if(!g_history.empty()) {
+            lv_obj_t *head = ui_kit::label(layer, "搜索历史", g_theme.muted);
+            lv_obj_set_pos(head, ui_px(24), top + ui_px(2));
+            const int htop = top + section_h();
+            for(int i = 0; i < (int)g_history.size(); ++i) {
+                const int ry = htop + i * rh - g_offset;
+                if(ry + rh <= htop) continue;
+                if(ry >= bottom) break;
+                const bool sel = i == g_sel;
+                if(sel)
+                    ui_kit::box(layer, ui_px(12), ry, w - ui_px(24), rh - ui_px(4), g_theme.fg);
+                lv_obj_t *item =
+                    ui_kit::label(layer, g_history[(size_t)i], sel ? g_theme.bg : g_theme.fg);
+                lv_obj_set_pos(item, ui_px(24), ry + ui_px(2));
+                const int idx = i;
+                ui_kit::hit(ui_px(12), ry, w - ui_px(12), ry + rh - ui_px(4),
+                            [idx] { choose_history(idx); });
+            }
+        } else {
+            const int y = top + ui_px(16);
+            lv_obj_t *l =
+                ui_kit::label(layer, "输入词条开头的一两个字,底下就列出候选", g_theme.muted);
+            lv_obj_set_pos(l, ui_px(24), y);
+            // 起始屏就这一处能写字,把按键说明挂在这儿 —— 别处都挤满了。
+            lv_obj_t *k1 = ui_kit::label(layer, "Tab 切到词典 / 设置", g_theme.muted);
+            lv_obj_set_pos(k1, ui_px(24), y + (ui_line_h() + ui_px(8)) * 2);
+            lv_obj_t *k2 = ui_kit::label(layer, "Ctrl+Space 中英文", g_theme.muted);
+            lv_obj_set_pos(k2, ui_px(24), y + (ui_line_h() + ui_px(8)) * 3);
+        }
     } else if(g_cands.empty()) {
         lv_obj_t *l = ui_kit::label(layer, "没有以「" + g_query + "」开头的词条", g_theme.fg);
         lv_obj_set_pos(l, ui_px(24), top + ui_px(16));
@@ -402,7 +489,8 @@ bool key(int key) {
 
     switch(k) {
     case '\n':
-        choose_selected();
+        if(g_query.empty()) choose_history(g_sel);
+        else choose_selected();
         return true;
     case KEY_LEFT:
         g_cursor = prev_boundary(g_query, g_cursor);
@@ -411,11 +499,11 @@ bool key(int key) {
         g_cursor = next_boundary(g_query, g_cursor);
         return true;
     case KEY_HOME:
-        if(!g_cands.empty() && !composing) move_sel(-(int)g_cands.size());
+        if(item_count() > 0 && !composing) move_sel(-item_count());
         else g_cursor = 0;
         return true;
     case KEY_END:
-        if(!g_cands.empty() && !composing) move_sel((int)g_cands.size());
+        if(item_count() > 0 && !composing) move_sel(item_count());
         else g_cursor = (int)g_query.size();
         return true;
     case 8:  // 退格:删光标前面那个码点
@@ -457,15 +545,17 @@ bool key(int key) {
 }
 
 void drag(int dy) {
-    if(g_cands.empty()) return;
-    const int max_off = std::max(0, (int)g_cands.size() * row_h() - view_h());
+    const int n = item_count();
+    if(n == 0) return;
+    const int vh = items_view_h();
+    const int max_off = std::max(0, n * row_h() - vh);
     g_offset = std::max(0, std::min(g_offset - dy, max_off));
     // 拖到底之后光标跟着走到看得见的范围里,不然再按上下键会从看不见的地方开始。
     const int top_row = g_offset / row_h();
-    const int bottom_row = (g_offset + view_h()) / row_h();
+    const int bottom_row = (g_offset + vh) / row_h();
     if(g_sel < top_row) g_sel = top_row;
     if(g_sel > bottom_row) g_sel = bottom_row;
-    if(g_sel >= (int)g_cands.size()) g_sel = (int)g_cands.size() - 1;
+    if(g_sel >= n) g_sel = n - 1;
 }
 
 }  // namespace ui_search

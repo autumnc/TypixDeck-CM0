@@ -62,7 +62,7 @@ public:
 
 private:
     struct Face {
-        std::unique_ptr<reader::FreeTypeFont> font;
+        std::unique_ptr<freeink::book::RenderFont> font;
         std::vector<uint8_t> bytes;  // initMemory 只是借用;别动它的大小
         std::string family;
     };
@@ -97,5 +97,14 @@ std::string find_fallback_font(const std::vector<std::string> &dirs);
 // 互补,不会把同一支挑两遍。SPTICIHAI3.0-Medium-plane02 这类内部名就是
 // ZhongHuaSongPlane02 的字体就是这一档:4.3 万个扩展 B,一个 BMP 汉字都没有。
 std::string find_extension_font(const std::vector<std::string> &dirs);
+
+// 一次挑齐两支系统字体,并把结果按「字体目录清单 + 每支大小/修改时间」的指纹
+// 缓存在 ~/.typix-dict/system_fonts。每次启动逐支 FT_New_Face 探测整个 ~/.fonts
+// 很贵(设备上二十来支、两百多 MB),目录没变就直接用上次的。
+struct SystemFonts {
+    std::string fallback;
+    std::string extension;
+};
+SystemFonts find_system_fonts(const std::vector<std::string> &dirs);
 
 }  // namespace dict
